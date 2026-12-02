@@ -357,8 +357,13 @@ def create_spotcheck_round(project: Path, document: Document, seed: int | None =
     return directory
 
 
-def _defect_knowledge_path(project: Path) -> Path:
-    return project.resolve(strict=True).parent / ".knowledge" / "en_zh_hans" / "defect_families.md"
+def _defect_knowledge_path(project: Path, knowledge_dir: Path | None = None) -> Path:
+    if knowledge_dir is not None:
+        base = knowledge_dir.resolve()
+    else:
+        parent = project.resolve(strict=True).parent
+        base = (parent.parent if parent.name == "projects" else parent) / "knowledge"
+    return base / "en_zh_hans" / "defect_families.md"
 
 
 def _require_current_document(project: Path, document: Document) -> None:
@@ -624,6 +629,7 @@ def run_agent_spotcheck_round(
 
 def close_spotcheck_defect_families(
     project: Path, document: Document, directory: Path, closure: dict,
+    *, knowledge_dir: Path | None = None,
 ) -> dict:
     _require_current_document(project, document)
     sample = read_json(directory / "sample.json")
@@ -649,7 +655,7 @@ def close_spotcheck_defect_families(
             raise ValueError(f"Defect family {family_id!r} reported issues do not match reviewer evidence")
     sample_by_id = {item["unit_id"]: item for item in sample["samples"]}
     _validate_family_closure_record(closure, sample, set(expected), document, sample_by_id)
-    knowledge_path = _defect_knowledge_path(project)
+    knowledge_path = _defect_knowledge_path(project, knowledge_dir=knowledge_dir)
     if any(value["category"] in QUALITY_FAMILY_CATEGORIES for value in expected.values()):
         _require_git_ignored(project, knowledge_path)
     closure_path = directory / "closure.json"

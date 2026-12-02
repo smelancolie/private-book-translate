@@ -80,12 +80,12 @@ class AgentBackendTests(unittest.TestCase):
     def setUp(self):
         self.repo = Path(__file__).parents[1]
         self.language = load_language_package("en", "zh-Hans")
-        self.temp_root = self.repo / "projects" / f".test-agent-{uuid.uuid4().hex}"
+        self.temp_root = self.repo / ".test-tmp" / f"agent-backend-{uuid.uuid4().hex}"
         self.temp_root.mkdir(parents=True)
         self.addCleanup(self._cleanup)
 
     def _cleanup(self):
-        self.assertTrue(self.temp_root.resolve().is_relative_to((self.repo / "projects").resolve()))
+        self.assertTrue(self.temp_root.resolve().is_relative_to((self.repo / ".test-tmp").resolve()))
         shutil.rmtree(self.temp_root, ignore_errors=True)
 
     def project(self, text="# First\n\nThe river runs west.\n\n# Second\n\nThe wind grows quiet.\n"):

@@ -6,12 +6,15 @@ import unittest
 import uuid
 
 from private_translate.core.model import TranslationUnit, content_hash
-from private_translate.core.project import create_project
-from private_translate.core.state import merge_saved_state
+from private_translate.core.project import (
+    create_project, find_non_project_entries, is_project_dir, list_projects,
+)
+from private_translate.core.state import merge_saved_state, read_json
 from private_translate.core.glossary import load_glossary
 from private_translate.core.language import load_language_package
 from private_translate.core.providers import ProviderCapabilities
 from private_translate.core.pipeline import run_project
+from private_translate.host import list_projects as list_host_projects
 
 
 class PhaseOneTests(unittest.TestCase):
@@ -47,9 +50,51 @@ class PhaseOneTests(unittest.TestCase):
 
     def test_private_data_paths_are_gitignored(self):
         repo = Path(__file__).parents[1]
-        for path in ("projects/example/source/book.md", ".env"):
+        for path in (
+            "projects/example/source/book.md",
+            "inputs/book.epub",
+            "knowledge/en_zh_hans/defect_families.md",
+            ".local/audit/report.md",
+            ".env",
+        ):
             result = subprocess.run(["git", "check-ignore", "--quiet", "--", path], cwd=repo)
             self.assertEqual(result.returncode, 0, path)
+
+    def test_project_discovery_filters_non_projects_and_blocks_nesting(self):
+        temp_root = Path(__file__).parents[1] / ".test-tmp" / f"discovery-{uuid.uuid4().hex}"
+        temp_root.mkdir(parents=True)
+        self.addCleanup(lambda: shutil.rmtree(temp_root, ignore_errors=True))
+        inputs_dir = temp_root / "inputs"
+        projects_dir = temp_root / "projects"
+        inputs_dir.mkdir()
+        source = inputs_dir / "sample-book.md"
+        source.write_text("# Chapter 1\n\nHello world.\n", encoding="utf-8")
+
+        project = create_project(source, projects_dir, display_name="Sample Book")
+        manifest = read_json(project / "project.json")
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["display_name"], "Sample Book")
+        self.assertTrue(manifest["created_at"].endswith("Z"))
+        self.assertTrue(is_project_dir(project))
+
+        stray_dir = projects_dir / "audit-scratch"
+        stray_dir.mkdir()
+        (projects_dir / "notes.txt").write_text("stray", encoding="utf-8")
+        self.assertFalse(is_project_dir(stray_dir))
+
+        records = list_projects(projects_dir)
+        self.assertEqual([item["project_id"] for item in records], [project.name])
+        self.assertEqual(records[0]["display_name"], "Sample Book")
+        self.assertEqual([entry.name for entry in find_non_project_entries(projects_dir)], ["audit-scratch", "notes.txt"])
+
+        host_records = list_host_projects(projects_dir)
+        self.assertEqual(len(host_records), 1)
+        self.assertEqual(host_records[0]["project_id"], project.name)
+        self.assertEqual(host_records[0]["status"], "imported")
+        self.assertEqual(host_records[0]["host_status"], "not_started")
+
+        with self.assertRaisesRegex(ValueError, "inside an existing project workspace"):
+            create_project(source, project / "nested")
 
     def test_private_workspace_and_supported_input(self):
         temp_root = Path(__file__).parents[1] / ".test-tmp" / "phase1"

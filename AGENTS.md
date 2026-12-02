@@ -1,7 +1,7 @@
 # Project rules
 
 - This project is local-first and private by default. Never add publication, rights, release, Digest, launcher, or `private_use` overlay flows.
-- Keep source files, workspace state, translations, QA records, and generated artifacts under ignored `projects/` directories.
+- Keep `projects/` strictly for real translation project workspaces (`projects/<id>/` with `project.json`). Store unimported source books under ignored `inputs/`, cross-project defect knowledge under ignored `knowledge/`, local development/audit/smoke artifacts under ignored `.local/`, and automated test scratch directories exclusively under ignored `.test-tmp/`. Never place tests, audits, smoke runs, or Git worktrees inside `projects/`.
 - The only initial language pair is `en` → `zh-Hans`; language rules live in its language package, not in the format adapters or shared pipeline.
 - EPUB and Markdown adapters produce the same canonical model and use the same translation, glossary, state, and QA code.
 - Preserve input files and format structure. Reject encrypted content/DRM; preserve standard font obfuscation without decrypting it.
@@ -13,7 +13,7 @@
 # Codex host integration
 
 - Drive translation through `private_translate.host`: call `advance_host_run`, dispatch its returned tasks, submit worker JSON with `submit_host_result`, then advance again. Do not wait for a Codex worker inside a Python call.
-- Query progress with `get_project_status`. Create workspaces with `core.project.create_project`, and finish with `core.pipeline.build_project` and `validate_project`; the package has no product CLI entry point.
+- Query projects and progress with `list_projects` and `get_project_status`. Create workspaces with `core.project.create_project`, and finish with `core.pipeline.build_project` and `validate_project`; the package has no product CLI entry point.
 - Dispatch translation and chapter review to distinct real Codex workers using `spawn_agent` or `followup_task`. Bind each task's logical `worker_id` to its actual worker; workers write only their result JSON under the ignored project, and the core applies results.
 - Dispatch terminology proposals and book-consistency review through the same host handoff. Keep terminology approval manual; bind consistency review to an independent reviewer and its fixes to the original translation owner. Pass explicit `ProviderCapabilities` task budgets to `advance_host_run`; the formal host path does not create or call an HTTP provider.
 - The core's `gpt-6-luna-max` selection maps to the Codex `luna_worker` role (`gpt-6-luna`, reasoning `max`). Pass the actual model to the host API. Other model selections require a matching available host worker; surface unavailable selections instead of silently substituting a model or API backend.

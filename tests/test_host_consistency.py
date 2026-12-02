@@ -103,8 +103,10 @@ def consistency_result(task, *, reviewer_id=None, issues=None):
 class HostConsistencyTests(unittest.TestCase):
     def setUp(self):
         self.repo = Path(__file__).parents[1]
+        temp_base = self.repo / ".test-tmp"
+        temp_base.mkdir(parents=True, exist_ok=True)
         self.temporary = tempfile.TemporaryDirectory(
-            prefix=".test-host-consistency-", dir=self.repo / "projects",
+            prefix="host-consistency-", dir=temp_base,
         )
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)

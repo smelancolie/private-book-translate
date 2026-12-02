@@ -41,12 +41,12 @@ class ApiProvider:
 class ExecutionContractTests(unittest.TestCase):
     def setUp(self):
         self.repo = Path(__file__).parents[1]
-        self.temp_root = self.repo / "projects" / f".test-execution-{uuid.uuid4().hex}"
+        self.temp_root = self.repo / ".test-tmp" / f"execution-{uuid.uuid4().hex}"
         self.temp_root.mkdir(parents=True)
         self.addCleanup(self._cleanup)
 
     def _cleanup(self):
-        self.assertTrue(self.temp_root.resolve().is_relative_to((self.repo / "projects").resolve()))
+        self.assertTrue(self.temp_root.resolve().is_relative_to((self.repo / ".test-tmp").resolve()))
         shutil.rmtree(self.temp_root, ignore_errors=True)
 
     def project(self, text="# First\n\nAda greets the reader.\n\n# Second\n\nBob answers.\n"):

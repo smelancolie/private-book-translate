@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 from pathlib import Path
+import tempfile
 import unittest
 import uuid
 
@@ -97,11 +98,11 @@ class HostBudgetTests(unittest.TestCase):
             methodName="test_formal_host_run_needs_no_api_environment_or_http_provider",
         )
         self.fixture.repo = Path(__file__).parents[1]
-        self.fixture.root = (
-            self.fixture.repo / "projects" / "f01-n03-2026-10-04" / "host-budget-tests"
-            / uuid.uuid4().hex
-        )
-        self.fixture.root.mkdir(parents=True)
+        temp_base = self.fixture.repo / ".test-tmp"
+        temp_base.mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(prefix="host-budgets-", dir=temp_base)
+        self.addCleanup(self.temporary.cleanup)
+        self.fixture.root = Path(self.temporary.name)
         self.fixture.worker = host_fixture.HostWorker()
 
     def _advance(self, project, capabilities):

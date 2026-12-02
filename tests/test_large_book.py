@@ -146,7 +146,9 @@ class LargeBookTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("GITHUB_ACTIONS") == "true", "Large-book regression runs in GitHub Actions after push")
     def test_large_book_never_sends_full_book_to_provider(self):
         repo = Path(__file__).parents[1]
-        with tempfile.TemporaryDirectory(dir=repo / "tests") as temporary:
+        temp_base = repo / ".test-tmp"
+        temp_base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="large-book-", dir=temp_base) as temporary:
             root = Path(temporary)
             source = root / "large.md"
             source.write_text("\n\n".join(

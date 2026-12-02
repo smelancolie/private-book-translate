@@ -1,4 +1,7 @@
 projects/
+inputs/
+knowledge/
+.local/
 .env
 .venv/
 __pycache__/

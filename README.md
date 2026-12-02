@@ -33,15 +33,16 @@ from private_translate.core.project import create_project
 from private_translate.core.pipeline import build_project, validate_project
 from private_translate.core.providers import ProviderCapabilities
 from private_translate.host import (
-    advance_host_run, get_host_request, get_project_status, submit_host_result,
-    start_host_spotcheck, finish_host_spotcheck,
+    advance_host_run, get_host_request, get_project_status, list_projects,
+    submit_host_result, start_host_spotcheck, finish_host_spotcheck,
 )
 
 capabilities = ProviderCapabilities("codex-host", "gpt-6-luna",
     max_context_tokens=8000, max_output_tokens=2000,
     supports_json_mode=True, supports_parallel_requests=True)
 # 这里声明本次任务预算；根据实际宿主能力调整。
-project = create_project(Path("projects/inputs/book.epub"), Path("projects"))
+project = create_project(Path("inputs/book.epub"))
+all_projects = list_projects()
 status = get_project_status(project)
 request = advance_host_run(project, capabilities=capabilities, bilingual=True,
                            agent_model="gpt-6-luna", review_model="gpt-6-luna")
@@ -52,7 +53,7 @@ request = advance_host_run(project, capabilities=capabilities, bilingual=True,
 
 `start_host_spotcheck(project, seed=17, reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id, model=host_spotcheck_model)` 返回两个 SpotcheckTask。审阅者 ID 应绑定两个真实、独立的宿主 worker；宿主按任务指定的模型执行，并分别提交 SpotcheckEvidence。`finish_host_spotcheck` 在两份结果齐全后执行已有证据接收与评分流程。使用不同 seed 完成第二轮后，调用 `build_project` 和 `validate_project`。
 
-`get_project_status(project)` 返回 `project_id`、实际运行 `status`、`unit_counts`、交接 `host_status` 和 `pending_task_ids`。刚初始化的工作区为 `imported`；查询不会解析输入或派发 Agent。翻译完成的单元以 `qa_pending`、`qa_passed` 等状态汇总，其余单元使用 translation status。
+`list_projects(projects_dir=Path("projects"))` 列出 `projects/` 下所有含合法 `project.json` 的真实翻译项目并附带实时进度摘要，自动过滤非项目杂项。`get_project_status(project)` 返回 `project_id`、实际运行 `status`、`unit_counts`、交接 `host_status` 和 `pending_task_ids`。刚初始化的工作区为 `imported`；查询不会解析输入或派发 Agent。翻译完成的单元以 `qa_pending`、`qa_passed` 等状态汇总，其余单元使用 translation status。
 
 任务交接保存在 `work/host/request.json`，宿主结果保存在 `work/host/results/<task_id>.json`，都位于被忽略的项目目录。Python 进程退出后用 `get_host_request` 恢复待执行任务；已提交结果显示为 `results_ready`。相同结果重复提交只确认存储，不重复修改译文；不同结果不能覆盖已有结果。真正合并 patch、记录章节 QA 和抽检完成状态的是后续的 advance/finish 操作。
 
@@ -97,17 +98,24 @@ validation = validate_project(project)
 
 候选输出、抽样清单、worker evidence、`reviews.json` 与 `closure.json` 都位于被忽略的本地项目工作区。审阅者身份由宿主绑定，分数和发现由真实 worker 给出；验证器校验所提供证据与当前项目状态的一致性。
 
-## 工作区
+## 本地目录布局与工作区
+
+本地私有文件与开发临时目录按单一职责隔离（均被 `.gitignore` 忽略）：
 
 ```text
-projects/<id>/
-├── project.json
-├── source/       # 原始输入副本，永不覆盖
-├── work/         # canonical 文档与断点状态
-├── glossary/     # candidates.csv 提案、terms.csv 锁定术语、occurrences.json 本地索引
-├── qa/           # 章节、全书、抽检、缺陷闭环、alignment
-├── state/        # 最近运行状态
-└── output/       # 目标语与可选双语候选/最终产物
+inputs/           # 待导入的原始 EPUB / Markdown 书籍（可选）
+knowledge/        # 跨项目共享语言知识库，例如 en_zh_hans/defect_families.md
+.local/           # 本地开发、审计与手工冒烟专用区
+.test-tmp/        # 自动化单元测试专用临时目录
+projects/         # 仅存放真实翻译项目工作区，每个一级子目录对应一本书
+└── <id>/
+    ├── project.json
+    ├── source/       # 原始输入副本，永不覆盖
+    ├── work/         # canonical 文档与断点状态
+    ├── glossary/     # candidates.csv 提案、terms.csv 锁定术语、occurrences.json 本地索引
+    ├── qa/           # 章节、全书、抽检、缺陷闭环、alignment
+    ├── state/        # 最近运行状态
+    └── output/       # 目标语与可选双语候选/最终产物
 ```
 
 首次推进会在翻译前本地发现重复专名和术语，并通过宿主 Agent 生成 `glossary/candidates.csv` 提案。人工将条目的 `status` 改为 `approved` 后，下次运行会把它锁入 `terms.csv`；只有 `approved` 项进入强制术语表。`proposed` 与 `rejected` 项不会影响翻译。正式宿主分批使用显式传入的 `ProviderCapabilities` 和现有语言包预算，不依赖 HTTP provider 客户端。

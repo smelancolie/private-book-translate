@@ -33,15 +33,16 @@ from private_translate.core.project import create_project
 from private_translate.core.pipeline import build_project, validate_project
 from private_translate.core.providers import ProviderCapabilities
 from private_translate.host import (
-    advance_host_run, get_host_request, get_project_status, submit_host_result,
-    start_host_spotcheck, finish_host_spotcheck,
+    advance_host_run, get_host_request, get_project_status, list_projects,
+    submit_host_result, start_host_spotcheck, finish_host_spotcheck,
 )
 
 capabilities = ProviderCapabilities("codex-host", "gpt-6-luna",
     max_context_tokens=8000, max_output_tokens=2000,
     supports_json_mode=True, supports_parallel_requests=True)
 # Declare the task budgets here; adjust them to the host's actual capabilities.
-project = create_project(Path("projects/inputs/book.epub"), Path("projects"))
+project = create_project(Path("inputs/book.epub"))
+all_projects = list_projects()
 status = get_project_status(project)
 request = advance_host_run(project, capabilities=capabilities, bilingual=True,
                            agent_model="gpt-6-luna", review_model="gpt-6-luna")
@@ -52,7 +53,7 @@ When `request["status"] == "awaiting_host"`, the host reads `task`, `model`, and
 
 `start_host_spotcheck(project, seed=17, reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id, model=host_spotcheck_model)` returns two SpotcheckTasks. Bind the reviewer IDs to two real, independent host workers. The host executes each task with its specified model and submits each SpotcheckEvidence result separately. Once both results are available, `finish_host_spotcheck` runs the existing evidence acceptance and scoring workflow. After completing a second round with a different seed, call `build_project` and `validate_project`.
 
-`get_project_status(project)` returns `project_id`, the actual execution `status`, `unit_counts`, the handoff `host_status`, and `pending_task_ids`. A newly initialized workspace is `imported`; querying status does not parse the input or dispatch Agents. Units whose translation is complete are summarized by states such as `qa_pending` and `qa_passed`; other units use their translation status.
+`list_projects(projects_dir=Path("projects"))` lists valid translation project workspaces under `projects/` (containing a valid `project.json`) with live progress summaries while ignoring non-project clutter. `get_project_status(project)` returns `project_id`, the actual execution `status`, `unit_counts`, the handoff `host_status`, and `pending_task_ids`. A newly initialized workspace is `imported`; querying status does not parse the input or dispatch Agents. Units whose translation is complete are summarized by states such as `qa_pending` and `qa_passed`; other units use their translation status.
 
 Task handoffs are saved in `work/host/request.json`, and host results in `work/host/results/<task_id>.json`, both under the ignored project directory. After a Python process exits, use `get_host_request` to resume pending tasks; submitted results appear as `results_ready`. Resubmitting an identical result only confirms its storage and does not modify the translation again. A different result cannot overwrite an existing one. Subsequent advance/finish operations merge patches and record chapter QA and spot-check completion states.
 
@@ -97,17 +98,24 @@ When no handoff is pending, `advance_host_run` reparses the source and preserves
 
 Candidate outputs, sample lists, worker evidence, `reviews.json`, and `closure.json` all remain in the ignored local project workspace. The host binds reviewer identities, and real workers provide scores and findings. The validator checks that the supplied evidence matches the current project state.
 
-## Workspace
+## Local Directory Layout and Workspace
+
+Local private files and development scratch directories are separated by single responsibility (all ignored by `.gitignore`):
 
 ```text
-projects/<id>/
-├── project.json
-├── source/       # Original input copies; never overwritten
-├── work/         # Canonical document and resume state
-├── glossary/     # candidates.csv proposals, terms.csv locked terms, occurrences.json local index
-├── qa/           # Chapter, book, spot checks, defect closure, alignment
-├── state/        # Latest run state
-└── output/       # Target-language and optional bilingual candidate/final outputs
+inputs/           # Unimported source EPUB / Markdown files (optional)
+knowledge/        # Cross-project shared language knowledge, e.g. en_zh_hans/defect_families.md
+.local/           # Local development, audit, and manual smoke scratch space
+.test-tmp/        # Dedicated temporary directory for automated unit tests
+projects/         # Strictly real translation project workspaces; one top-level folder per book
+└── <id>/
+    ├── project.json
+    ├── source/       # Original input copies; never overwritten
+    ├── work/         # Canonical document and resume state
+    ├── glossary/     # candidates.csv proposals, terms.csv locked terms, occurrences.json local index
+    ├── qa/           # Chapter, book, spot checks, defect closure, alignment
+    ├── state/        # Latest run state
+    └── output/       # Target-language and optional bilingual candidate/final outputs
 ```
 
 On the first advance, repeated proper names and terms are discovered locally before translation, and host Agents generate proposals in `glossary/candidates.csv`. After a user manually changes an entry's `status` to `approved`, the next run locks it into `terms.csv`. Only `approved` entries enter the mandatory glossary; `proposed` and `rejected` entries do not affect translation. Batching in the primary host workflow uses explicitly supplied `ProviderCapabilities` and the existing language-package budgets, without relying on an HTTP provider client.

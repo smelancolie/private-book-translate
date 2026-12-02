@@ -92,12 +92,12 @@ class AgentReviewTests(unittest.TestCase):
     def setUp(self):
         self.repo = Path(__file__).parents[1]
         self.language = load_language_package("en", "zh-Hans")
-        self.temp_root = self.repo / "projects" / f".test-review-{uuid.uuid4().hex}"
+        self.temp_root = self.repo / ".test-tmp" / f"agent-review-{uuid.uuid4().hex}"
         self.temp_root.mkdir(parents=True)
         self.addCleanup(self._cleanup)
 
     def _cleanup(self):
-        self.assertTrue(self.temp_root.resolve().is_relative_to((self.repo / "projects").resolve()))
+        self.assertTrue(self.temp_root.resolve().is_relative_to((self.repo / ".test-tmp").resolve()))
         shutil.rmtree(self.temp_root, ignore_errors=True)
 
     def project(self, text="The lighthouse was not burning."):

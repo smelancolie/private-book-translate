@@ -58,7 +58,7 @@ class AgentSpotcheckTests(unittest.TestCase):
     def setUp(self):
         self.repo = Path(__file__).parents[1]
         self.root = self.repo / ".test-tmp" / f"agent-spotcheck-{uuid.uuid4().hex}"
-        self.project = self.root / "workspace"
+        self.project = self.root / "projects" / "workspace"
         (self.project / "qa").mkdir(parents=True)
         (self.project / "work").mkdir()
         self.document = Document(
@@ -226,8 +226,10 @@ class AgentSpotcheckTests(unittest.TestCase):
             close_spotcheck_defect_families(self.project, self.document, first_dir, unresolved)
         closed = close_spotcheck_defect_families(self.project, self.document, first_dir, closure)
         self.assertEqual(closed["quality_rules_added"], 1)
-        knowledge = self.project.parent / ".knowledge" / "en_zh_hans" / "defect_families.md"
+        knowledge = self.root / "knowledge" / "en_zh_hans" / "defect_families.md"
         self.assertIn("Rebuild information order", knowledge.read_text(encoding="utf-8"))
+        self.assertFalse((self.project.parent / ".knowledge").exists())
+        self.assertFalse((self.project.parent / "knowledge").exists())
 
         third = run_agent_spotcheck_round(self.project, self.document, 606, "a", "b", FakeSpotcheckExecutor("worker-a"), FakeSpotcheckExecutor("worker-b"))
         fourth = run_agent_spotcheck_round(self.project, self.document, 707, "a", "b", FakeSpotcheckExecutor("worker-a"), FakeSpotcheckExecutor("worker-b"))

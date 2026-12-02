@@ -17,6 +17,7 @@ from .core.pipeline import (
     DEFAULT_AGENT_MODEL, DEFAULT_AGENT_REVIEW_MODEL, _load_project,
     _write_run_state, assert_project_source_current, run_project,
 )
+from .core.project import DEFAULT_PROJECTS_DIR, list_projects as _list_project_records
 from .core.spotcheck import (
     DEFAULT_AGENT_SPOTCHECK_MODEL, REVIEWERS, accept_spotcheck_evidence_pair,
     create_spotcheck_round, create_spotcheck_tasks, finalize_spotcheck_round,
@@ -109,6 +110,15 @@ def get_project_status(project: Path) -> dict:
     return {"project_id": manifest["project_id"], "status": status,
             "unit_counts": counts, "host_status": request["status"],
             "pending_task_ids": [item["task"]["task_id"] for item in request["tasks"]]}
+
+
+def list_projects(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> list[dict]:
+    """List translation projects under projects_dir with live status summaries."""
+    results = []
+    for record in _list_project_records(projects_dir):
+        status = get_project_status(Path(record["path"]))
+        results.append({**record, **status})
+    return results
 
 
 def submit_host_result(project: Path, result: dict) -> dict:

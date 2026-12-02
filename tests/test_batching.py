@@ -33,7 +33,9 @@ class RecordingProvider:
 class BatchingTests(unittest.TestCase):
     def setUp(self):
         self.repo = Path(__file__).parents[1]
-        self.temp = tempfile.TemporaryDirectory(dir=self.repo / "tests")
+        temp_base = self.repo / ".test-tmp"
+        temp_base.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(prefix="batching-", dir=temp_base)
         self.root = Path(self.temp.name)
 
     def tearDown(self):

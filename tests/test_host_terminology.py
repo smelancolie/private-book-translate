@@ -55,14 +55,14 @@ class HostExecutor:
 class HostTerminologyTests(unittest.TestCase):
     def setUp(self):
         self.repo = Path(__file__).parents[1]
-        self.root = self.repo / "projects" / f".test-host-terminology-{uuid.uuid4().hex}"
+        self.root = self.repo / ".test-tmp" / f"host-terminology-{uuid.uuid4().hex}"
         self.root.mkdir(parents=True)
         self.addCleanup(self._cleanup)
         self.language = load_language_package("en", "zh-Hans")
         self.capabilities = ProviderCapabilities("fake", "small", 3000, 256, True, False)
 
     def _cleanup(self):
-        self.assertTrue(self.root.resolve().is_relative_to((self.repo / "projects").resolve()))
+        self.assertTrue(self.root.resolve().is_relative_to((self.repo / ".test-tmp").resolve()))
         shutil.rmtree(self.root, ignore_errors=True)
 
     def project(self, text):
