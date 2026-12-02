@@ -11,6 +11,7 @@ import uuid
 from .glossary import load_glossary
 from .language import load_language_package
 from .model import Document, TranslationUnit, content_hash
+from .project import load_defect_knowledge_rules
 from .state import read_json, write_json
 
 
@@ -337,7 +338,7 @@ def build_translation_task(
         "proper_noun_slice": [item for item in proper_noun_slice or [] if item["entity_id"] in entity_ids],
         "proper_noun_occurrences": occurrences,
         "style_rules": [language["language_rules"][key] for key in ("translation", "terminology", "proper_names", "style", "typography", "polysemy")],
-        "translation_quality_rules": list(_QUALITY_RULES),
+        "translation_quality_rules": list(dict.fromkeys([*_QUALITY_RULES, *load_defect_knowledge_rules(project)])),
         "polysemy_watchlist": polysemy_watchlist or [],
         "output_contract": {
             "schema": "TranslationPatch", "schema_version": SCHEMA_VERSION,

@@ -79,6 +79,24 @@ def find_non_project_entries(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> list[
     return sorted(entry for entry in projects_dir.iterdir() if not is_project_dir(entry))
 
 
+def defect_knowledge_path(project: Path, knowledge_dir: Path | None = None) -> Path:
+    """Return the cross-project defect knowledge markdown path outside projects/."""
+    if knowledge_dir is not None:
+        base = knowledge_dir.resolve()
+    else:
+        parent = project.resolve(strict=True).parent
+        base = (parent.parent if parent.name == "projects" else parent) / DEFAULT_KNOWLEDGE_DIR.name
+    return base / "en_zh_hans" / "defect_families.md"
+
+
+def load_defect_knowledge_rules(project: Path, knowledge_dir: Path | None = None) -> list[str]:
+    """Read validated reusable defect rules for shift-left injection into translation and review."""
+    path = defect_knowledge_path(project, knowledge_dir=knowledge_dir)
+    if not path.is_file():
+        return []
+    return [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("- ")]
+
+
 def _assert_not_inside_project(projects_dir: Path) -> None:
     resolved = projects_dir.resolve()
     for candidate in (resolved, *resolved.parents):

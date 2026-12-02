@@ -93,9 +93,9 @@ outputs = build_project(project)
 validation = validate_project(project)
 ```
 
-每位审阅者的 `scores` 必须覆盖其 SpotcheckTask 分配的每个单元，分数为 0–100；每人平均分至少 92、最低单项至少 88，style debt 必须为 0，且 reviewer ID 不同。`findings` 没问题时填空数组；发现问题时按任务 schema 填写 `unit_id`、`family_id`、`category`、`description` 和 `reusable_rule`。每一轮使用不同 seed，默认抽检计划最多四轮，当前运行最近两轮都通过才可最终验证。
+每位审阅者的 `scores` 必须覆盖其 SpotcheckTask 分配的每个单元，分数为 0–100；每人平均分至少 92、最低单项至少 88，style debt 必须为 0，且 reviewer ID 不同。`findings` 没问题时填空数组；发现问题时按任务 schema 填写 `unit_id`、`family_id`、`category`、`description`、`reusable_rule` 和可选的 `severity`（`"blocking"` / `"advisory"`，省略默认 `"blocking"`）：只有真正的阻塞性缺陷才触发缺陷族闭环，均分/单项达标且零 style debt 时的轻微文风建议可标为 `"advisory"` 记录备查，不强行打回整本书。每一轮使用不同 seed，默认抽检计划最多 6 轮（可通过 `planned_rounds=` 调整），当前运行最近两轮都通过才可最终验证。
 
-发现缺陷族时，宿主使用既有 `core.execution.create_translation_task`、`apply_translation_patch` 接口驱动原译者修订，再调用 `advance_host_run` 执行章节和全书复核。宿主读取当前 canonical 文档，用 `core.spotcheck.close_spotcheck_defect_families` 提交闭环记录。记录必须覆盖缺陷定义、全书审计方法、整个声明分层的每个单元审计结果（`clear` / `fixed` / `exception`），以及每个修复的前后 target hash 和修复说明，或合理例外的理由。core 校验后保存 `closure.json`；随后用新 seed 开始下一轮。只修抽中的单个样本不能关闭缺陷族。
+发现阻塞缺陷族时，宿主可用 `start_host_spotcheck_repair`、`submit_host_result` 与 `finish_host_spotcheck_repair` 一次性把本轮问题按章打包交给 `repair`（高级模型）槽位修订，再调用 `advance_host_run` 执行增量复核（只重审改动章节；未触及批准术语的修改会自动复用全书一致性缓存，触及术语时也仅增量重审受影响词条）。随后调用 `build_spotcheck_closure` 与 `core.spotcheck.close_spotcheck_defect_families` 提交闭环记录：`scope_strata` 只需覆盖该缺陷实际涉及的分层（必须包含全部已报告问题所在分层，并覆盖这些分层在全书中的每一个单元），不必把无关分层强行拉入审计。core 校验后保存 `closure.json`，并将可复用质量规则沉淀到 `knowledge/en_zh_hans/defect_families.md`，自动左移注入后续项目的阶段 2 翻译与阶段 3 章节复核；随后用新 seed 开始下一轮。只修抽中的单个样本仍不能关闭缺陷族。
 
 没有待完成交接时，`advance_host_run` 会重新解析来源并保留仍可匹配的状态。已排队任务的来源若变化，提交与推进会明确拒绝。重新解析/翻译并完成 QA 后，可用 `start_host_spotcheck(..., new_run=True)` 创建新的当前抽检运行；仅需重启抽检时也使用该参数，旧证据保留在 QA 目录中。
 

@@ -26,6 +26,7 @@ from .execution import (
 )
 from .glossary import consistency_issues, load_glossary
 from .model import Document, TranslationUnit, content_hash
+from .project import load_defect_knowledge_rules
 from .providers import ProviderCapabilities, TranslationProvider
 from .state import read_json, write_json
 
@@ -367,18 +368,22 @@ def run_chapter_qa_agent(
             translated = [unit for unit in document.units if unit.section_id == section.section_id and unit.translatable]
         for _ in range(REVIEWS_PER_INVOCATION):
             context = json.dumps({"section_title": section.title}, ensure_ascii=False)
+            learned_rules = load_defect_knowledge_rules(project)
             def task_for_batch(batch, batch_context, index, count):
                 source_text = " ".join(unit.source_text.casefold() for unit in batch)
+                capsule = {
+                    "section_title": section.title,
+                    "review_model": review_model,
+                    "batch_context": json.loads(batch_context),
+                    "glossary_slice": [term for term in glossary if term["source"].casefold() in source_text],
+                    "review_batch": {"index": index, "count": count, "unit_ids": [unit.id for unit in batch]},
+                }
+                if learned_rules:
+                    capsule["quality_rules"] = learned_rules
                 return create_review_task(
                     document, section.section_id, reviewer_id, translation_owner_id,
                     language["review_rubric"],
-                    context_capsule={
-                        "section_title": section.title,
-                        "review_model": review_model,
-                        "batch_context": json.loads(batch_context),
-                        "glossary_slice": [term for term in glossary if term["source"].casefold() in source_text],
-                        "review_batch": {"index": index, "count": count, "unit_ids": [unit.id for unit in batch]},
-                    },
+                    context_capsule=capsule,
                     unit_ids=[unit.id for unit in batch],
                 )
 
@@ -502,6 +507,26 @@ def run_chapter_qa_agent(
             _save_document(project, document)
             raise RuntimeError(f"Chapter {section.section_id} still needs a zero-issue full recheck; resume to continue")
     return document
+
+
+def _consistency_term_hashes(translated: list, glossary: list[dict]) -> tuple[str, dict[str, str]]:
+    per_term: dict[str, str] = {}
+    for term in glossary:
+        pattern = re.compile(re.escape(term["source"]), re.IGNORECASE)
+        preferred = term.get("preferred_translation", "")
+        forbidden = [value for value in term.get("forbidden_translations", "").split("|") if value]
+        matched = []
+        for unit in translated:
+            target = unit.target_text or ""
+            if (
+                pattern.search(unit.source_text)
+                or (preferred and preferred in target)
+                or any(bad in target for bad in forbidden)
+            ):
+                matched.append(unit)
+        per_term[term["source"].casefold()] = _target_hash(matched)
+    scope_hash = content_hash(json.dumps(sorted(per_term.items()), ensure_ascii=False))
+    return scope_hash, per_term
 
 
 def _consistency_candidates(project: Path, translated: list, glossary: list[dict]) -> tuple[list, list]:
@@ -687,6 +712,7 @@ def run_book_consistency_agent(
     translated = [unit for unit in document.units if unit.translatable and unit.target_text is not None]
     target_hash = _target_hash(translated)
     glossary_hash = content_hash(json.dumps(glossary, ensure_ascii=False, sort_keys=True))
+    term_scope_hash, per_term_hashes = _consistency_term_hashes(translated, glossary)
     report = read_json(report_path) if report_path.exists() else {"rounds": []}
     review_config = {"reviewer_id": reviewer_id, "translation_owner_id": translation_owner_id,
                      "review_model": review_model, "rubric": language["consistency_rubric"]}
@@ -695,14 +721,40 @@ def run_book_consistency_agent(
             and report.get("review_config") == review_config):
         return document
     active = report.get("active_round")
+    if (active is None and report.get("status") == "PASS" and report.get("actual_backend") == 1
+            and report.get("glossary_hash") == glossary_hash
+            and report.get("review_config") == review_config
+            and report.get("term_scope_hash") == term_scope_hash
+            and not consistency_issues(translated, glossary)):
+        report["target_hash"] = target_hash
+        write_json(report_path, report)
+        return document
     if active is None:
         issues, candidates = _consistency_candidates(project, translated, glossary)
+        issue_unit_ids = {issue.get("unit_id") for issue in issues if issue.get("unit_id")}
+        reusable_terms = (
+            report.get("passed_term_hashes", {})
+            if (
+                report.get("status") == "PASS"
+                and report.get("actual_backend") == 1
+                and report.get("glossary_hash") == glossary_hash
+                and report.get("review_config") == review_config
+            )
+            else {}
+        )
         by_id = {unit.id: unit for unit in translated}
         active = {"round": len(report["rounds"]) + 1, "phase": "review", "task_ids": [],
                   "target_hash": target_hash, "glossary_hash": glossary_hash,
+                  "term_scope_hash": term_scope_hash, "per_term_hashes": per_term_hashes,
                   "review_config": review_config,
                   "issues": issues, "fix_task_ids": [], "fixes_applied": 0}
         for candidate in candidates:
+            term_key = candidate["term"].casefold()
+            if (
+                reusable_terms.get(term_key) == per_term_hashes.get(term_key)
+                and not (issue_unit_ids & set(candidate["unit_ids"]))
+            ):
+                continue
             units = [by_id[unit_id] for unit_id in candidate["unit_ids"]]
             context = json.dumps({"candidate_term": candidate["term"],
                                   "preferred_translation": candidate["preferred_translation"],
@@ -758,7 +810,11 @@ def run_book_consistency_agent(
                                      "status": "PASS", "evidence_task_ids": active["task_ids"],
                                      "reviewer_id": reviewer_id, "review_model": review_model})
             report.pop("active_round")
-            report.update(status="PASS", target_hash=target_hash, glossary_hash=glossary_hash)
+            report.update(
+                status="PASS", target_hash=target_hash, glossary_hash=glossary_hash,
+                term_scope_hash=active.get("term_scope_hash", term_scope_hash),
+                passed_term_hashes=active.get("per_term_hashes", per_term_hashes),
+            )
             write_json(report_path, report)
             return document
         active.update(phase="fix", issues=issues, fix_batches=[], fix_index=0, pending_fix_task_id=None)

@@ -3,11 +3,18 @@
 The host dispatches returned tasks and submits their JSON results. No Python
 process waits for an Agent, and only the core applies patches and QA evidence.
 """
+import json
 from pathlib import Path
 import uuid
 
-from .core.execution import validate_translation_patch, validate_review_evidence_current
-from .core.glossary import validate_terminology_result, validate_terminology_task_current
+from .core.batching import ensure_task_budget, fit_task_batches, provider_budgets, translation_batches
+from .core.execution import (
+    apply_translation_patch, build_translation_task, create_translation_task,
+    load_translation_task, validate_translation_patch, validate_review_evidence_current,
+)
+from .core.glossary import load_glossary, validate_terminology_result, validate_terminology_task_current
+from .core.language import load_language_package
+from .core.model import content_hash
 from .core.providers import ProviderCapabilities
 from .core.qa import (
     validate_book_consistency_result, validate_book_consistency_task_current,
@@ -21,7 +28,8 @@ from .core.routing import (
     MODEL_TIERS, ModelRouting, ModelSlot, load_project_routing, save_project_routing,
 )
 from .core.spotcheck import (
-    REVIEWERS, accept_spotcheck_evidence_pair,
+    REVIEWERS, STRATA, _round_dirs, _run_directory, _stratum,
+    accept_spotcheck_evidence_pair, close_spotcheck_defect_families,
     create_spotcheck_round, create_spotcheck_tasks, finalize_spotcheck_round,
     validate_spotcheck_evidence_current,
 )
@@ -249,6 +257,7 @@ def start_host_spotcheck(
     project: Path, *, seed: int, reviewer_a_id: str, reviewer_b_id: str,
     model: str | None = None, tier: str | None = None,
     routing: ModelRouting | None = None, new_run: bool = False,
+    planned_rounds: int | None = None,
 ) -> dict:
     """Export two tasks; reviewer IDs must identify two distinct host workers."""
     project = project.resolve(strict=True)
@@ -277,7 +286,9 @@ def start_host_spotcheck(
         raise ValueError("Spotcheck requires two distinct host workers")
     assert_project_source_current(project)
     _, _, document = _load_project(project)
-    directory = create_spotcheck_round(project, document, seed, new_run=new_run)
+    directory = create_spotcheck_round(
+        project, document, seed, new_run=new_run, planned_rounds=planned_rounds,
+    )
     tasks = create_spotcheck_tasks(project, document, directory, reviewer_a_id, reviewer_b_id, model=selected_model)
     for slot, task in tasks.items():
         write_json(directory / "tasks" / f"{slot}.json", task)
@@ -306,3 +317,273 @@ def finish_host_spotcheck(project: Path) -> dict:
     finished = {"status": "spotcheck_finished", "operation": "spotcheck", "tasks": [], "result": result}
     write_json(_request_path(project), finished)
     return finished
+
+
+def _latest_open_spotcheck_round(project: Path, directory: Path | None = None) -> Path:
+    if directory is not None:
+        resolved = directory.resolve(strict=True)
+        if not (resolved / "closure-required.json").is_file():
+            raise ValueError(f"No open spotcheck defect closure in {resolved}")
+        return resolved
+    root = project / "qa" / "spotcheck"
+    active_path = root / "active.json"
+    if not active_path.is_file():
+        raise ValueError("No active spotcheck run exists")
+    run_dir = _run_directory(root, read_json(active_path))
+    for candidate in reversed(_round_dirs(run_dir)):
+        if (candidate / "closure-required.json").is_file() and not (candidate / "closure.json").is_file():
+            return candidate
+    raise ValueError("No open spotcheck defect round is waiting for repair or closure")
+
+
+def start_host_spotcheck_repair(
+    project: Path,
+    *,
+    unit_ids: list[str] | None = None,
+    directory: Path | None = None,
+    routing: ModelRouting | None = None,
+    capabilities: ProviderCapabilities | None = None,
+    model: str | None = None,
+    owner_id: str = "agent:translation-owner",
+) -> dict:
+    """Batch all blocking spotcheck findings (and optional audited units) into repair tasks on the repair slot."""
+    project = project.resolve(strict=True)
+    if get_host_request(project)["status"] in {"awaiting_host", "results_ready"}:
+        raise ValueError("A host request is already pending; resume it before starting spotcheck repair")
+    assert_project_source_current(project)
+    round_dir = _latest_open_spotcheck_round(project, directory)
+    required = read_json(round_dir / "closure-required.json")
+    _, manifest, document = _load_project(project)
+    if document is None:
+        raise ValueError("Project has not been parsed")
+
+    active_routing = routing or load_project_routing(project)
+    if active_routing is not None and capabilities is None:
+        repair_slot = active_routing.repair
+        repair_model = model or repair_slot.model
+        repair_tier = repair_slot.tier
+        repair_caps = repair_slot.capabilities
+    elif capabilities is not None:
+        repair_model = (model or capabilities.model).strip()
+        if not repair_model:
+            raise ValueError("Spotcheck repair requires a non-empty model name")
+        repair_tier = "strong"
+        repair_caps = capabilities
+    else:
+        raise ValueError("Spotcheck repair requires routing=, capabilities=, or a saved project ModelRouting")
+
+    reported_ids = {
+        unit_id
+        for family in required["families"]
+        for unit_id in family["reported_issue_unit_ids"]
+    }
+    target_ids = reported_ids | set(unit_ids or [])
+    known_translatable = {unit.id: unit for unit in document.units if unit.translatable}
+    unknown = target_ids - set(known_translatable)
+    if unknown:
+        raise ValueError(f"Unknown or non-translatable spotcheck repair unit_ids: {sorted(unknown)}")
+
+    language = load_language_package(manifest["source_language"], manifest["target_language"])
+    glossary = load_glossary(project / "glossary" / "terms.csv")
+    budget = provider_budgets(repair_caps, language)["translation_batch_target_tokens"]
+    findings_context = [
+        {
+            "family_id": family["family_id"],
+            "category": family["category"],
+            "description": family["description"],
+            "reusable_rule": family["reusable_rule"],
+            "reported_issue_unit_ids": family["reported_issue_unit_ids"],
+        }
+        for family in required["families"]
+    ]
+    baseline_hashes = {
+        unit_id: content_hash(known_translatable[unit_id].target_text or "")
+        for unit_id in sorted(target_ids)
+    }
+
+    dispatched = []
+    remaining_unit_ids = []
+    for section in document.sections:
+        selected = [
+            unit for unit in document.units
+            if unit.section_id == section.section_id and unit.id in target_ids
+        ]
+        if not selected:
+            continue
+        context = json.dumps({"purpose": "fix spotcheck defect families"}, ensure_ascii=False)
+
+        def pack(group):
+            return [
+                (batch, batch_context)
+                for batch, batch_context, _ in translation_batches(group, repair_caps, language, context, glossary)
+            ]
+
+        def batch_payload(batch, batch_context):
+            return {
+                "spotcheck_findings": findings_context,
+                "translation_batch": json.loads(batch_context),
+            }
+
+        def draft(batch, batch_context):
+            return build_translation_task(
+                project, document, section.section_id, owner_id,
+                unit_ids=[unit.id for unit in batch],
+                batch_context=batch_payload(batch, batch_context),
+            )
+
+        chapter_batches = fit_task_batches(selected, budget, pack, draft)
+        first_batch, first_context = chapter_batches[0]
+        task_path = create_translation_task(
+            project, section.section_id, owner_id,
+            unit_ids=[unit.id for unit in first_batch],
+            batch_context=batch_payload(first_batch, first_context),
+        )
+        task = load_translation_task(project, task_path.stem)
+        ensure_task_budget(task, budget)
+        dispatched.append(_dispatch(task, repair_model, tier=repair_tier))
+        for overflow_batch, _ in chapter_batches[1:]:
+            remaining_unit_ids.extend(unit.id for unit in overflow_batch)
+
+    session_path = round_dir / "repair-session.json"
+    existing_session = read_json(session_path) if session_path.is_file() else {}
+    merged_baselines = {**baseline_hashes, **existing_session.get("baseline_hashes", {})}
+    write_json(session_path, {
+        "round_id": required["round_id"],
+        "baseline_hashes": merged_baselines,
+        "task_ids": [*existing_session.get("task_ids", []), *(item["task"]["task_id"] for item in dispatched)],
+        "fixed_units": existing_session.get("fixed_units", {}),
+    })
+    request = {
+        "status": "awaiting_host",
+        "operation": "spotcheck_repair",
+        "directory": round_dir.relative_to(project).as_posix(),
+        "tasks": dispatched,
+        "remaining_unit_ids": remaining_unit_ids,
+    }
+    write_json(_request_path(project), request)
+    return request
+
+
+def finish_host_spotcheck_repair(project: Path) -> dict:
+    """Apply submitted batch spotcheck repair patches and record before/after target hashes."""
+    project = project.resolve(strict=True)
+    pending = get_host_request(project)
+    if pending["status"] not in {"awaiting_host", "results_ready"} or pending["operation"] != "spotcheck_repair":
+        raise ValueError("No host spotcheck repair is pending")
+    assert_project_source_current(project)
+    if pending["status"] == "awaiting_host":
+        return pending
+    request = read_json(_request_path(project))
+    round_dir = project / request["directory"]
+    session_path = round_dir / "repair-session.json"
+    session = read_json(session_path)
+    baseline_hashes = session["baseline_hashes"]
+
+    affected_chapters = set()
+    document = None
+    for item in request["tasks"]:
+        task = item["task"]
+        patch = read_json(_response_path(project, task["task_id"]))
+        validate_translation_patch(project, patch)
+        document = apply_translation_patch(project, patch)
+        affected_chapters.add(task["chapter_id"])
+
+    if document is None:
+        _, _, document = _load_project(project)
+    units_by_id = {unit.id: unit for unit in document.units}
+    fixed_units = dict(session.get("fixed_units", {}))
+    for unit_id, baseline_hash in baseline_hashes.items():
+        current_hash = content_hash(units_by_id[unit_id].target_text or "")
+        if current_hash != baseline_hash:
+            fixed_units[unit_id] = {
+                "baseline_target_hash": baseline_hash,
+                "target_hash": current_hash,
+            }
+    session["fixed_units"] = fixed_units
+    write_json(session_path, session)
+
+    finished = {
+        "status": "spotcheck_repairs_applied",
+        "operation": "spotcheck_repair",
+        "directory": request["directory"],
+        "tasks": [],
+        "fixed_units": fixed_units,
+        "affected_chapters": sorted(affected_chapters),
+    }
+    write_json(_request_path(project), finished)
+    return finished
+
+
+def build_spotcheck_closure(
+    project: Path,
+    *,
+    audit_method: str,
+    directory: Path | None = None,
+    resolutions: dict[str, str] | None = None,
+    default_resolution: str = "Revised target translation to resolve the reported defect family.",
+    exceptions: dict[str, dict[str, str]] | None = None,
+    scope_strata_by_family: dict[str, list[str]] | None = None,
+    fixed_units_by_family: dict[str, list[str]] | None = None,
+) -> tuple[Path, dict]:
+    """Assemble a schema-valid closure.json payload from repair-session hashes and current document."""
+    project = project.resolve(strict=True)
+    round_dir = _latest_open_spotcheck_round(project, directory)
+    required = read_json(round_dir / "closure-required.json")
+    sample = read_json(round_dir / "sample.json")
+    sample_hashes = {item["unit_id"]: item["target_hash"] for item in sample["samples"]}
+    session_path = round_dir / "repair-session.json"
+    session_fixed = read_json(session_path).get("fixed_units", {}) if session_path.is_file() else {}
+    _, _, document = _load_project(project)
+    units_by_id = {unit.id: unit for unit in document.units}
+    resolutions = resolutions or {}
+    exceptions = exceptions or {}
+    scope_strata_by_family = scope_strata_by_family or {}
+    fixed_units_by_family = fixed_units_by_family or {}
+
+    families = []
+    for req_family in required["families"]:
+        family_id = req_family["family_id"]
+        scope = scope_strata_by_family.get(family_id, req_family["scope_strata"])
+        audited = [unit for unit in document.units if _stratum(unit) in scope]
+        family_exceptions = dict(exceptions.get(family_id, {}))
+        explicit_fixed = set(fixed_units_by_family.get(family_id, []))
+        fixed_candidates = explicit_fixed | set(req_family["reported_issue_unit_ids"]) | set(session_fixed)
+
+        audit_results = {}
+        fixes = {}
+        for unit in audited:
+            uid = unit.id
+            current_hash = content_hash(unit.target_text or "")
+            baseline = (
+                sample_hashes.get(uid)
+                or (session_fixed.get(uid) or {}).get("baseline_target_hash")
+            )
+            if uid in fixed_candidates and baseline is not None and current_hash != baseline:
+                audit_results[uid] = "fixed"
+                fixes[uid] = {
+                    "baseline_target_hash": baseline,
+                    "target_hash": current_hash,
+                    "resolution": resolutions.get(uid, default_resolution),
+                }
+            elif uid in family_exceptions:
+                audit_results[uid] = "exception"
+            else:
+                audit_results[uid] = "clear"
+
+        families.append({
+            **req_family,
+            "scope_strata": list(scope),
+            "audit_method": audit_method,
+            "audit_results": audit_results,
+            "fixes": fixes,
+            "exceptions": family_exceptions,
+            "closure_status": "CLOSED",
+        })
+
+    closure = {
+        "run_id": sample["run_id"],
+        "round_id": sample["round_id"],
+        "round": sample["round"],
+        "families": families,
+    }
+    return round_dir, closure

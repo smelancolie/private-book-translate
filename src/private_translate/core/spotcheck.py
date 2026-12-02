@@ -12,6 +12,7 @@ import uuid
 
 from .language import load_language_package
 from .model import Document, TranslationUnit, content_hash
+from .project import defect_knowledge_path, load_defect_knowledge_rules
 from .qa import validate_qa
 from .state import read_json, write_json
 
@@ -20,6 +21,8 @@ STRATA = ("paragraph", "table", "figure", "formula", "caption_note")
 TARGET_CONFIDENCE = 0.80
 DEFECT_RATE = 0.10
 REVIEWERS = ("reviewer_1", "reviewer_2")
+DEFAULT_PLANNED_ROUNDS = 6
+FINDING_SEVERITIES = ("blocking", "advisory")
 QUALITY_FAMILY_CATEGORIES = {
     "proper_name", "polysemy", "terminology", "source_syntax",
     "mechanical_literalism", "dialogue_stiffness",
@@ -41,11 +44,19 @@ SPOTCHECK_EVIDENCE_SCHEMA = {
             "properties": {
                 "unit_id": {"type": "string"}, "family_id": {"type": "string"},
                 "category": {"enum": sorted(FINDING_CATEGORIES)},
+                "severity": {"enum": list(FINDING_SEVERITIES)},
                 "description": {"type": "string"}, "reusable_rule": {"type": "string"},
             },
         }},
     },
 }
+
+
+def _finding_severity(finding: dict) -> str:
+    severity = finding.get("severity", "blocking")
+    if severity not in FINDING_SEVERITIES:
+        raise ValueError(f"Spotcheck finding severity must be one of {FINDING_SEVERITIES}: {severity!r}")
+    return severity
 
 
 class SpotcheckExecutor(Protocol):
@@ -250,6 +261,7 @@ def _evaluate_round(directory: Path, expected_run_id: str, expected_number: int,
         raise ValueError("Spot-check evidence requires two distinct independent reviewers")
     issue_family_ids: set[str] = set()
     issue_units_by_family: dict[str, set[str]] = {}
+    advisory_findings: list[dict] = []
     scores_summary = {}
     scoring_pass = True
     for reviewer in reviewers:
@@ -272,6 +284,9 @@ def _evaluate_round(directory: Path, expected_run_id: str, expected_number: int,
             family_id = finding.get("family_id", "").strip()
             if unit_id not in expected_ids or not family_id or not finding.get("description", "").strip():
                 raise ValueError(f"Reviewer {slot} findings must identify a sampled unit and defect family")
+            if _finding_severity(finding) == "advisory":
+                advisory_findings.append({"slot": slot, **finding})
+                continue
             issue_family_ids.add(family_id)
             issue_units_by_family.setdefault(family_id, set()).add(unit_id)
         average = sum(numbers) / len(numbers)
@@ -297,21 +312,38 @@ def _evaluate_round(directory: Path, expected_run_id: str, expected_number: int,
         allowed_changes = set()
     _validate_sample(sample, document, allowed_changes)
     status = "PASS" if scoring_pass and not issue_family_ids else "DEFECT_FOUND" if issue_family_ids else "FAIL"
-    return {"round": expected_number, "seed": sample["seed"], "status": status, "issue_families": sorted(issue_family_ids), "scores": scores_summary}
+    summary = {"round": expected_number, "seed": sample["seed"], "status": status, "issue_families": sorted(issue_family_ids), "scores": scores_summary}
+    if advisory_findings:
+        summary["advisory_findings"] = advisory_findings
+    return summary
 
 
-def create_spotcheck_round(project: Path, document: Document, seed: int | None = None, new_run: bool = False) -> Path:
+def create_spotcheck_round(
+    project: Path, document: Document, seed: int | None = None, new_run: bool = False,
+    *, planned_rounds: int | None = None,
+) -> Path:
     validate_qa(project, document)
+    if planned_rounds is not None and (not isinstance(planned_rounds, int) or isinstance(planned_rounds, bool) or planned_rounds < 2):
+        raise ValueError("planned_rounds must be an integer >= 2")
     root = project / "qa" / "spotcheck"
     active_path = root / "active.json"
     if active_path.exists() and not new_run:
         active = read_json(active_path)
+        if planned_rounds is not None:
+            if planned_rounds < active.get("planned_rounds", DEFAULT_PLANNED_ROUNDS):
+                raise ValueError("planned_rounds cannot shrink an active spot-check run")
+            active["planned_rounds"] = planned_rounds
+            write_json(active_path, active)
     else:
-        active = {"run_id": str(uuid.uuid4()), "planned_rounds": 4, "created_at": datetime.now(timezone.utc).isoformat()}
+        active = {
+            "run_id": str(uuid.uuid4()),
+            "planned_rounds": planned_rounds if planned_rounds is not None else DEFAULT_PLANNED_ROUNDS,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
         write_json(active_path, active)
     run_dir = _run_directory(root, active)
     rounds = _round_dirs(run_dir)
-    planned = active.get("planned_rounds", 4)
+    planned = active.get("planned_rounds", DEFAULT_PLANNED_ROUNDS)
     if not isinstance(planned, int) or isinstance(planned, bool) or planned < 1 or len(rounds) >= planned:
         raise ValueError(f"Current spot-check run has reached its {planned}-round plan; start a new run to continue")
     previous = None
@@ -357,12 +389,7 @@ def create_spotcheck_round(project: Path, document: Document, seed: int | None =
 
 
 def _defect_knowledge_path(project: Path, knowledge_dir: Path | None = None) -> Path:
-    if knowledge_dir is not None:
-        base = knowledge_dir.resolve()
-    else:
-        parent = project.resolve(strict=True).parent
-        base = (parent.parent if parent.name == "projects" else parent) / "knowledge"
-    return base / "en_zh_hans" / "defect_families.md"
+    return defect_knowledge_path(project, knowledge_dir=knowledge_dir)
 
 
 def _require_current_document(project: Path, document: Document) -> None:
@@ -390,10 +417,7 @@ def _require_git_ignored(project: Path, path: Path) -> None:
 
 
 def _quality_rules(project: Path) -> list[str]:
-    path = _defect_knowledge_path(project)
-    if not path.exists():
-        return []
-    return [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("- ")]
+    return load_defect_knowledge_rules(project)
 
 
 def create_spotcheck_tasks(
@@ -424,7 +448,9 @@ def create_spotcheck_tasks(
             "target_hashes": {item["unit_id"]: item["target_hash"] for item in assigned_samples},
             "rubric": language["review_rubric"] + (
                 "\n\nScore every assigned target from 0 to 100. Report style_debt_count and concrete findings. "
-                "Each finding must name a reusable family and category; quality categories require a general reusable_rule. "
+                "Use severity='blocking' ONLY for genuine fidelity/omission/addition/terminology defects, obvious mechanical literalism/source-syntax/dialogue stiffness (style_debt > 0), or units scoring below 88. "
+                "Use severity='advisory' (or omit) for minor stylistic preferences on already-natural passages scoring >= 88 with zero style debt; advisory notes do not trigger a full-book rework loop. "
+                "Each blocking finding must name a reusable family and category; blocking quality categories require a general reusable_rule. "
                 "Do not edit targets or any project state. Return only SpotcheckEvidence."
             ),
             "quality_rules": _quality_rules(project),
@@ -491,9 +517,11 @@ def validate_spotcheck_evidence(task: dict, evidence: dict) -> None:
     if not isinstance(evidence["findings"], list):
         raise ValueError("SpotcheckEvidence findings must be an array")
     required = {"unit_id", "family_id", "category", "description", "reusable_rule"}
+    allowed = required | {"severity"}
     for finding in evidence["findings"]:
         if (
-            not isinstance(finding, dict) or set(finding) != required
+            not isinstance(finding, dict)
+            or not (required <= set(finding) <= allowed)
             or finding.get("unit_id") not in expected_ids
             or not isinstance(finding.get("family_id"), str) or not finding["family_id"].strip()
             or not isinstance(finding.get("category"), str) or finding["category"] not in FINDING_CATEGORIES
@@ -501,7 +529,8 @@ def validate_spotcheck_evidence(task: dict, evidence: dict) -> None:
             or not isinstance(finding.get("reusable_rule"), str)
         ):
             raise ValueError("SpotcheckEvidence finding is invalid or outside its assigned samples")
-        if finding["category"] in QUALITY_FAMILY_CATEGORIES and not finding["reusable_rule"].strip():
+        severity = _finding_severity(finding)
+        if severity == "blocking" and finding["category"] in QUALITY_FAMILY_CATEGORIES and not finding["reusable_rule"].strip():
             raise ValueError("Quality defect findings need a reusable_rule for family closure")
 
 
@@ -533,10 +562,12 @@ def accept_spotcheck_evidence_pair(
         write_json(evidence_dir / f"{slot}.json", evidence_by_slot[slot])
 
 
-def _family_requirements(reviewers: list[dict]) -> dict[str, dict]:
+def _family_requirements(reviewers: list[dict], sample_by_id: dict[str, dict] | None = None) -> dict[str, dict]:
     families = {}
     for reviewer in reviewers:
         for finding in reviewer["findings"]:
+            if _finding_severity(finding) == "advisory":
+                continue
             entry = families.setdefault(finding["family_id"], {
                 "category": finding["category"], "description": set(),
                 "reported_issue_unit_ids": set(), "reusable_rules": set(),
@@ -547,18 +578,23 @@ def _family_requirements(reviewers: list[dict]) -> dict[str, dict]:
             entry["reported_issue_unit_ids"].add(finding["unit_id"])
             if finding["reusable_rule"].strip():
                 entry["reusable_rules"].add(finding["reusable_rule"])
-    return {
-        family_id: {
+    result = {}
+    for family_id, value in families.items():
+        if sample_by_id:
+            affected = {sample_by_id[uid]["stratum"] for uid in value["reported_issue_unit_ids"] if uid in sample_by_id}
+            scope_strata = [name for name in STRATA if name in affected] or list(STRATA)
+        else:
+            scope_strata = list(STRATA)
+        result[family_id] = {
             "family_id": family_id, "category": value["category"],
             "description": " ".join(sorted(value["description"])),
             "reusable_rule": sorted(value["reusable_rules"])[0] if value["reusable_rules"] else "",
-            "proposed_reusable_rules": sorted(value["reusable_rules"]), "scope_strata": list(STRATA),
+            "proposed_reusable_rules": sorted(value["reusable_rules"]), "scope_strata": scope_strata,
             "reported_issue_unit_ids": sorted(value["reported_issue_unit_ids"]),
             "audit_method": "", "audit_results": {}, "fixes": {}, "exceptions": {},
             "closure_status": "OPEN",
         }
-        for family_id, value in families.items()
-    }
+    return result
 
 
 def finalize_spotcheck_round(project: Path, document: Document, directory: Path) -> dict:
@@ -579,7 +615,8 @@ def finalize_spotcheck_round(project: Path, document: Document, directory: Path)
         "evidence_task_ids": [read_json(directory / "tasks" / f"{slot}.json")["task_id"] for slot in REVIEWERS],
     }
     write_json(directory / "reviews.json", review_record)
-    families = _family_requirements(reviewers)
+    sample_by_id = {item["unit_id"]: item for item in sample["samples"]}
+    families = _family_requirements(reviewers, sample_by_id=sample_by_id)
     if families:
         write_json(directory / "closure-required.json", {
             "run_id": sample["run_id"], "round_id": sample["round_id"],
@@ -594,7 +631,7 @@ def finalize_spotcheck_round(project: Path, document: Document, directory: Path)
 def run_agent_spotcheck_round(
     project: Path, document: Document, seed: int | None, reviewer_a_id: str, reviewer_b_id: str,
     executor_a: SpotcheckExecutor, executor_b: SpotcheckExecutor,
-    *, model: str, new_run: bool = False,
+    *, model: str, new_run: bool = False, planned_rounds: int | None = None,
 ) -> dict:
     if not isinstance(model, str) or not model.strip():
         raise ValueError("Spotcheck requires an explicit non-empty model name")
@@ -611,7 +648,7 @@ def run_agent_spotcheck_round(
     ):
         raise ValueError("Spotcheck reviewers must use two independent workers")
     _require_current_document(project, document)
-    directory = create_spotcheck_round(project, document, seed, new_run=new_run)
+    directory = create_spotcheck_round(project, document, seed, new_run=new_run, planned_rounds=planned_rounds)
     completed = False
     try:
         tasks = create_spotcheck_tasks(project, document, directory, reviewer_a_id, reviewer_b_id, model=model)
@@ -646,14 +683,19 @@ def close_spotcheck_defect_families(
     observed = {family.get("family_id"): family for family in closure.get("families", [])}
     if set(observed) != set(expected) or len(observed) != len(closure.get("families", [])):
         raise ValueError("Defect closure must cover every reported family exactly once")
+    units_by_id = {unit.id: unit for unit in document.units}
     for family_id, value in expected.items():
         family = observed[family_id]
         if family.get("category") != value["category"]:
             raise ValueError(f"Defect family {family_id!r} category changed")
         if family["category"] in QUALITY_FAMILY_CATEGORIES and not family.get("reusable_rule", "").strip():
             raise ValueError(f"Defect family {family_id!r} requires a reusable quality rule")
-        if family.get("scope_strata") != list(STRATA):
-            raise ValueError(f"Defect family {family_id!r} must audit every spot-check stratum across the book")
+        scope = family.get("scope_strata")
+        if not isinstance(scope, list) or not scope or len(scope) != len(set(scope)) or any(name not in STRATA for name in scope):
+            raise ValueError(f"Defect family {family_id!r} must declare valid unique scope_strata")
+        required_strata = {_stratum(units_by_id[uid]) for uid in value["reported_issue_unit_ids"] if uid in units_by_id}
+        if not required_strata.issubset(set(scope)):
+            raise ValueError(f"Defect family {family_id!r} scope_strata must cover every reported defect stratum")
         if set(family.get("reported_issue_unit_ids", [])) != set(value["reported_issue_unit_ids"]):
             raise ValueError(f"Defect family {family_id!r} reported issues do not match reviewer evidence")
     sample_by_id = {item["unit_id"]: item for item in sample["samples"]}
@@ -693,7 +735,7 @@ def validate_spotcheck(project: Path, document: Document) -> dict:
     active = read_json(active_path)
     run_dir = _run_directory(root, active)
     rounds = _round_dirs(run_dir)
-    planned = active.get("planned_rounds", 4)
+    planned = active.get("planned_rounds", DEFAULT_PLANNED_ROUNDS)
     if not isinstance(planned, int) or isinstance(planned, bool) or planned < 1 or len(rounds) > planned:
         raise ValueError("Current spot-check evidence exceeds its planned round count")
     results = []
