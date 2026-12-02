@@ -329,13 +329,22 @@ def run_chapter_qa_agent(
     project: Path, document: Document, provider: TranslationProvider | None, language: dict,
     glossary: list[dict[str, str]], executor: ReviewExecutor, *, reviewer_id: str,
     translation_owner_id: str, review_model: str, translation_backend: int,
-    translation_executor: ReviewExecutor | None = None, translation_model: str = "gpt-6-luna-max",
+    translation_executor: ReviewExecutor | None = None, translation_model: str | None = None,
     resume_fix_task_id: str | None = None,
     capabilities: ProviderCapabilities | None = None,
+    fix_capabilities: ProviderCapabilities | None = None,
 ) -> Document:
     if reviewer_id == translation_owner_id:
         raise ValueError("reviewer_id must differ from translation_owner_id")
+    if not isinstance(review_model, str) or not review_model.strip():
+        raise ValueError("review_model must be a non-empty model name")
     active_capabilities = capabilities if capabilities is not None else provider.capabilities
+    active_fix_capabilities = fix_capabilities if fix_capabilities is not None else active_capabilities
+    if translation_backend == 1:
+        effective_translation_model = translation_model if translation_model is not None else active_fix_capabilities.model
+        if not isinstance(effective_translation_model, str) or not effective_translation_model.strip():
+            raise ValueError("Agent chapter QA repair requires a non-empty translation_model")
+        translation_model = effective_translation_model
     budget = provider_budgets(active_capabilities, language)["review_batch_target_tokens"]
     for section in document.sections:
         translated = [unit for unit in document.units if unit.section_id == section.section_id and unit.translatable]
@@ -347,7 +356,7 @@ def run_chapter_qa_agent(
         if resume_fix_task_id is not None and load_translation_task(project, resume_fix_task_id)["chapter_id"] == section.section_id:
             record = next(row for row in rounds if resume_fix_task_id in row.get("fix_task_ids", []))
             document, applied = _agent_review_fixes(
-                project, document, section.section_id, record["issues"], active_capabilities, language, glossary,
+                project, document, section.section_id, record["issues"], active_fix_capabilities, language, glossary,
                 translation_executor, translation_owner_id, translation_model, record, rounds,
                 resume_task_id=resume_fix_task_id,
             )
@@ -462,7 +471,7 @@ def run_chapter_qa_agent(
                 if translation_executor is None:
                     raise RuntimeError("AGENT_FIX_BACKEND_UNAVAILABLE: translation owner is unavailable")
                 document, applied = _agent_review_fixes(
-                    project, document, section.section_id, issues, active_capabilities, language, glossary,
+                    project, document, section.section_id, issues, active_fix_capabilities, language, glossary,
                     translation_executor, translation_owner_id, translation_model, record, rounds,
                     resume_task_id=resume_fix_task_id,
                 )
@@ -662,13 +671,19 @@ def run_book_consistency_agent(
     glossary: list[dict[str, str]], executor: ReviewExecutor, *, reviewer_id: str,
     translation_owner_id: str, review_model: str, translation_executor: ReviewExecutor,
     translation_model: str,
+    fix_capabilities: ProviderCapabilities | None = None,
 ) -> Document:
     if reviewer_id == translation_owner_id:
         raise ValueError("Book consistency reviewer must differ from translation owner")
+    if not isinstance(review_model, str) or not review_model.strip():
+        raise ValueError("review_model must be a non-empty model name")
+    if not isinstance(translation_model, str) or not translation_model.strip():
+        raise ValueError("translation_model must be a non-empty model name")
     report_path = project / "qa/book-consistency.json"
+    active_fix_capabilities = fix_capabilities if fix_capabilities is not None else capabilities
     budgets = provider_budgets(capabilities, language)
     review_budget = budgets["review_batch_target_tokens"]
-    fix_budget = budgets["translation_batch_target_tokens"]
+    fix_budget = provider_budgets(active_fix_capabilities, language)["translation_batch_target_tokens"]
     translated = [unit for unit in document.units if unit.translatable and unit.target_text is not None]
     target_hash = _target_hash(translated)
     glossary_hash = content_hash(json.dumps(glossary, ensure_ascii=False, sort_keys=True))
@@ -760,7 +775,7 @@ def run_book_consistency_agent(
             batches = fit_task_batches(
                 units, fix_budget,
                 lambda group: [(batch, batch_context) for batch, batch_context, _ in
-                               translation_batches(group, capabilities, language, context, glossary)],
+                               translation_batches(group, active_fix_capabilities, language, context, glossary)],
                 lambda batch, batch_context: build_translation_task(
                     project, document, section.section_id, translation_owner_id,
                     unit_ids=[unit.id for unit in batch], batch_context=fix_context(batch, batch_context),

@@ -14,7 +14,7 @@ from private_translate.core.execution import (
 )
 from private_translate.core.language import load_language_package
 from private_translate.core.model import Document
-from private_translate.core.pipeline import DEFAULT_AGENT_REVIEW_MODEL, run_project
+from private_translate.core.pipeline import run_project
 from private_translate.core.project import create_project
 from private_translate.core.providers import ProviderCapabilities
 from private_translate.core.qa import run_chapter_qa_agent
@@ -169,7 +169,7 @@ class AgentReviewTests(unittest.TestCase):
         self.assertTrue(all(row["coverage_status"] == "FULL_CHAPTER_COVERAGE" for row in rounds[-2:]))
         self.assertGreater(rounds[-1]["review_batch_count"], 1)
         self.assertNotEqual(rounds[-1]["reviewer_id"], rounds[-1]["translation_owner_id"])
-        self.assertEqual(set(reviewer.models), {DEFAULT_AGENT_REVIEW_MODEL})
+        self.assertEqual(set(reviewer.models), {provider.capabilities.model})
         self.assertTrue(any(task["context_capsule"]["batch"].get("review_issues") for task in translator.tasks))
         self.assertEqual(len(list((project / "qa" / "review-evidence").glob("*.json"))), len(reviewer.tasks))
         self.assertTrue(all(unit.qa_status == "passed" for unit in Document.from_dict(read_json(project / "work" / "document.json")).units if unit.translatable))
@@ -186,7 +186,7 @@ class AgentReviewTests(unittest.TestCase):
         run_chapter_qa_agent(
             project, document, FakeProvider(), self.language, [], reviewer,
             reviewer_id="agent:reviewer", translation_owner_id="api:translation-owner",
-            review_model=DEFAULT_AGENT_REVIEW_MODEL, translation_backend=2,
+            review_model="test-review-model", translation_backend=2,
         )
         self.assertTrue(all("project_path" not in task and "document_path" not in task for task in reviewer.tasks))
         merged = Document.from_dict(read_json(project / "work" / "document.json"))

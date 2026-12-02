@@ -18,6 +18,7 @@ from .batching import (
     split_oversized_units, translation_batches,
 )
 from .providers import OpenAICompatibleProvider, ProviderCapabilities, TranslationProvider
+from .routing import ModelRouting
 from .qa import (
     _target_hash, run_book_consistency, run_book_consistency_agent,
     run_chapter_qa, run_chapter_qa_agent, validate_qa,
@@ -34,10 +35,6 @@ from .execution import (
     validate_translation_patch,
 )
 from .state import merge_saved_state, read_json, write_json
-
-
-DEFAULT_AGENT_MODEL = "gpt-6-luna-max"
-DEFAULT_AGENT_REVIEW_MODEL = "gpt-6-luna-max"
 
 
 class AgentExecutor(Protocol):
@@ -247,13 +244,16 @@ def run_project(
     project: Path, *, base_url: str | None = None, model: str | None = None,
     bilingual: bool = False, provider: TranslationProvider | None = None,
     translation_backend: int = 2, agent_executor: AgentExecutor | None = None,
-    agent_model: str = DEFAULT_AGENT_MODEL, review_backend: int = 2,
+    agent_model: str | None = None, review_backend: int = 2,
     review_executor: AgentExecutor | None = None, reviewer_id: str = "agent:chapter-reviewer",
-    review_model: str = DEFAULT_AGENT_REVIEW_MODEL, allow_review_fallback: bool = False,
+    review_model: str | None = None, allow_review_fallback: bool = False,
     resume_translation_task_id: str | None = None, resume_fix_task_id: str | None = None,
     auxiliary_executor: AgentExecutor | None = None, capabilities: ProviderCapabilities | None = None,
+    routing: ModelRouting | None = None,
     stop_after_terminology: bool = False,
 ) -> list[Path]:
+    if routing is not None and (capabilities is not None or agent_model is not None or review_model is not None):
+        raise ValueError("Pass either routing= or capabilities=/agent_model=/review_model=, not both")
     backend = select_translation_backend(translation_backend)
     if backend == "agent" and agent_executor is None:
         raise RuntimeError("AGENT_BACKEND_UNAVAILABLE: provide a host-native AgentExecutor; API fallback is disabled")
@@ -282,22 +282,49 @@ def run_project(
         write_json(project / "project.json", manifest)
     language = load_language_package(manifest["source_language"], manifest["target_language"])
     active_provider = None if auxiliary_executor is not None else (provider or _provider(base_url, model, language))
-    active_capabilities = capabilities if auxiliary_executor is not None else active_provider.capabilities
+    if routing is not None:
+        active_routing = routing
+        max_unit_tokens = min(
+            maximum_unit_tokens(slot.capabilities, language)
+            for slot in (
+                active_routing.translation,
+                active_routing.chapter_review,
+                active_routing.book_consistency,
+                active_routing.repair,
+            )
+        )
+    else:
+        active_capabilities = capabilities if auxiliary_executor is not None else active_provider.capabilities
+        if active_capabilities is None:
+            raise ValueError("Host execution requires routing= or capabilities=")
+        active_routing = ModelRouting.from_legacy(
+            capabilities=active_capabilities,
+            agent_model=agent_model,
+            review_model=review_model,
+        )
+        max_unit_tokens = maximum_unit_tokens(active_capabilities, language)
     source_path = project / manifest["source_file"]
     fresh = _adapter(manifest["format"]).import_file(source_path, manifest["source_language"], manifest["target_language"])
-    split_oversized_units(fresh, maximum_unit_tokens(active_capabilities, language))
+    split_oversized_units(fresh, max_unit_tokens)
     if saved is not None:
         fresh = merge_saved_state(fresh, saved)
     write_json(project / "work" / "document.json", fresh.to_dict())
-    prepare_terminology(project, fresh, active_provider, language,
-                        executor=auxiliary_executor, model=agent_model, capabilities=active_capabilities)
+    prepare_terminology(
+        project, fresh, active_provider, language,
+        executor=auxiliary_executor,
+        model=active_routing.terminology.model,
+        capabilities=active_routing.terminology.capabilities,
+    )
     if stop_after_terminology:
         _write_run_state(project, "terminology_ready")
         return []
     glossary = load_glossary(project / "glossary" / "terms.csv")
     if backend == "agent":
-        fresh = _translate_agent(fresh, project, active_capabilities, language, glossary, agent_executor, agent_model,
-                                 resume_task_id=resume_translation_task_id)
+        fresh = _translate_agent(
+            fresh, project, active_routing.translation.capabilities, language, glossary,
+            agent_executor, active_routing.translation.model,
+            resume_task_id=resume_translation_task_id,
+        )
     else:
         _translate(fresh, project, active_provider, language, glossary)
     if selected_review_backend == "agent":
@@ -306,9 +333,12 @@ def run_project(
             active_round = read_json(consistency_path).get("active_round")
             if active_round is not None and active_round["phase"] == "fix":
                 fresh = run_book_consistency_agent(
-                    project, fresh, active_capabilities, language, glossary, auxiliary_executor,
+                    project, fresh, active_routing.book_consistency.capabilities, language, glossary, auxiliary_executor,
                     reviewer_id=reviewer_id, translation_owner_id=translation_owner_id,
-                    review_model=review_model, translation_executor=agent_executor, translation_model=agent_model,
+                    review_model=active_routing.book_consistency.model,
+                    translation_executor=agent_executor,
+                    translation_model=active_routing.repair.model,
+                    fix_capabilities=active_routing.repair.capabilities,
                 )
         for _ in range(3):
             if auxiliary_executor is None:
@@ -316,18 +346,23 @@ def run_project(
             fresh = run_chapter_qa_agent(
                 project, fresh, active_provider, language, glossary, review_executor,
                 reviewer_id=reviewer_id, translation_owner_id=translation_owner_id,
-                review_model=review_model, translation_backend=1 if backend == "agent" else 2,
+                review_model=active_routing.chapter_review.model,
+                translation_backend=1 if backend == "agent" else 2,
                 translation_executor=agent_executor if backend == "agent" else None,
-                translation_model=agent_model,
+                translation_model=active_routing.repair.model,
                 resume_fix_task_id=resume_fix_task_id,
-                capabilities=active_capabilities,
+                capabilities=active_routing.chapter_review.capabilities,
+                fix_capabilities=active_routing.repair.capabilities,
             )
             resume_fix_task_id = None
             if auxiliary_executor is not None:
                 fresh = run_book_consistency_agent(
-                    project, fresh, active_capabilities, language, glossary, auxiliary_executor,
+                    project, fresh, active_routing.book_consistency.capabilities, language, glossary, auxiliary_executor,
                     reviewer_id=reviewer_id, translation_owner_id=translation_owner_id,
-                    review_model=review_model, translation_executor=agent_executor, translation_model=agent_model,
+                    review_model=active_routing.book_consistency.model,
+                    translation_executor=agent_executor,
+                    translation_model=active_routing.repair.model,
+                    fix_capabilities=active_routing.repair.capabilities,
                 )
             report = read_json(project / "qa" / "book-consistency.json")
             if report.get("status") == "PASS" and report.get("target_hash") == _target_hash(

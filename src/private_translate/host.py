@@ -14,12 +14,14 @@ from .core.qa import (
     validate_book_consistency_fix_current,
 )
 from .core.pipeline import (
-    DEFAULT_AGENT_MODEL, DEFAULT_AGENT_REVIEW_MODEL, _load_project,
-    _write_run_state, assert_project_source_current, run_project,
+    _load_project, _write_run_state, assert_project_source_current, run_project,
 )
 from .core.project import DEFAULT_PROJECTS_DIR, list_projects as _list_project_records
+from .core.routing import (
+    MODEL_TIERS, ModelRouting, ModelSlot, load_project_routing, save_project_routing,
+)
 from .core.spotcheck import (
-    DEFAULT_AGENT_SPOTCHECK_MODEL, REVIEWERS, accept_spotcheck_evidence_pair,
+    REVIEWERS, accept_spotcheck_evidence_pair,
     create_spotcheck_round, create_spotcheck_tasks, finalize_spotcheck_round,
     validate_spotcheck_evidence_current,
 )
@@ -60,9 +62,12 @@ def _request_path(project: Path) -> Path:
     return project / "work" / "host" / "request.json"
 
 
-def _dispatch(task: dict, model: str) -> dict:
-    return {"task": task, "model": model,
-            "worker_id": task.get("owner_id") or task["reviewer_id"]}
+def _dispatch(task: dict, model: str, tier: str | None = None) -> dict:
+    payload = {"task": task, "model": model,
+               "worker_id": task.get("owner_id") or task["reviewer_id"]}
+    if tier is not None:
+        payload["tier"] = tier
+    return payload
 
 
 def _validate_auxiliary_task_current(project: Path, task: dict, result: dict | None = None) -> None:
@@ -156,17 +161,48 @@ def submit_host_result(project: Path, result: dict) -> dict:
     return {"status": "result_stored", "task_id": task["task_id"]}
 
 
+def _resolve_run_routing(
+    project: Path,
+    *,
+    capabilities: ProviderCapabilities | None,
+    routing: ModelRouting | None,
+    agent_model: str | None,
+    review_model: str | None,
+) -> ModelRouting:
+    if routing is not None:
+        if capabilities is not None or agent_model is not None or review_model is not None:
+            raise ValueError("Pass either routing= or capabilities=/agent_model=/review_model=, not both")
+        return routing
+    if capabilities is not None:
+        return ModelRouting.from_legacy(
+            capabilities=capabilities,
+            agent_model=agent_model,
+            review_model=review_model,
+        )
+    if agent_model is not None or review_model is not None:
+        raise ValueError("Pass routing= or capabilities= when specifying agent_model= or review_model=")
+    saved = load_project_routing(project)
+    if saved is None:
+        raise ValueError("Pass routing= or capabilities= to advance_host_run")
+    return saved
+
+
 def advance_host_run(
-    project: Path, *, capabilities: ProviderCapabilities,
-    bilingual: bool = False, agent_model: str = DEFAULT_AGENT_MODEL,
-    review_model: str = DEFAULT_AGENT_REVIEW_MODEL, reviewer_id: str = "host:chapter-reviewer",
+    project: Path, *, capabilities: ProviderCapabilities | None = None,
+    routing: ModelRouting | None = None,
+    bilingual: bool = False, agent_model: str | None = None,
+    review_model: str | None = None, reviewer_id: str = "host:chapter-reviewer",
 ) -> dict:
     """Run until the next Agent task or candidate output, then return immediately.
 
-    Use the same capabilities/model settings throughout one pending run. All
+    Use the same capabilities/routing settings throughout one pending run. All
     model tasks, including terminology and consistency, execute in the host.
     """
     project = project.resolve(strict=True)
+    active_routing = _resolve_run_routing(
+        project, capabilities=capabilities, routing=routing,
+        agent_model=agent_model, review_model=review_model,
+    )
     pending = get_host_request(project)
     resume_translation = resume_fix = None
     stop_after_terminology = False
@@ -188,18 +224,21 @@ def advance_host_run(
     executor = FileHostExecutor(project)
     try:
         outputs = run_project(
-            project, capabilities=capabilities, auxiliary_executor=executor, bilingual=bilingual,
-            translation_backend=1, agent_executor=executor, agent_model=agent_model,
+            project, routing=active_routing, auxiliary_executor=executor, bilingual=bilingual,
+            translation_backend=1, agent_executor=executor,
             review_backend=1, review_executor=executor, reviewer_id=reviewer_id,
-            review_model=review_model, resume_translation_task_id=resume_translation,
+            resume_translation_task_id=resume_translation,
             resume_fix_task_id=resume_fix,
             stop_after_terminology=stop_after_terminology,
         )
     except HostTaskPending as pending_task:
+        slot = active_routing.slot_for_task(pending_task.task)
+        save_project_routing(project, active_routing)
         request = {"status": "awaiting_host", "operation": "run",
-                   "tasks": [_dispatch(pending_task.task, pending_task.model)]}
+                   "tasks": [_dispatch(pending_task.task, pending_task.model, tier=slot.tier)]}
         _write_run_state(project, "awaiting_host", host_task_id=pending_task.task["task_id"])
     else:
+        save_project_routing(project, active_routing)
         request = {"status": "terminology_ready" if stop_after_terminology else "spotcheck_pending", "operation": "run", "tasks": [],
                    "outputs": [str(path) for path in outputs]}
     write_json(_request_path(project), request)
@@ -208,10 +247,30 @@ def advance_host_run(
 
 def start_host_spotcheck(
     project: Path, *, seed: int, reviewer_a_id: str, reviewer_b_id: str,
-    model: str = DEFAULT_AGENT_SPOTCHECK_MODEL, new_run: bool = False,
+    model: str | None = None, tier: str | None = None,
+    routing: ModelRouting | None = None, new_run: bool = False,
 ) -> dict:
     """Export two tasks; reviewer IDs must identify two distinct host workers."""
     project = project.resolve(strict=True)
+    if routing is not None and (model is not None or tier is not None):
+        raise ValueError("Pass either routing= or model=/tier= to start_host_spotcheck, not both")
+    if tier is not None and tier not in MODEL_TIERS:
+        raise ValueError(f"Model tier must be one of {MODEL_TIERS}: {tier!r}")
+    if routing is not None:
+        selected_model = routing.spotcheck.model
+        selected_tier = routing.spotcheck.tier
+    elif model is not None:
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("Spotcheck requires an explicit non-empty model name")
+        selected_model = model.strip()
+        saved = load_project_routing(project)
+        selected_tier = tier or (saved.spotcheck.tier if saved and saved.spotcheck.model == selected_model else "strong")
+    else:
+        saved = load_project_routing(project)
+        if saved is None:
+            raise ValueError("Spotcheck requires model= or a configured project ModelRouting")
+        selected_model = saved.spotcheck.model
+        selected_tier = tier or saved.spotcheck.tier
     if get_host_request(project)["status"] in {"awaiting_host", "results_ready"}:
         raise ValueError("A host request is already pending; resume it before starting another")
     if not reviewer_a_id.strip() or not reviewer_b_id.strip() or reviewer_a_id.casefold() == reviewer_b_id.casefold():
@@ -219,12 +278,12 @@ def start_host_spotcheck(
     assert_project_source_current(project)
     _, _, document = _load_project(project)
     directory = create_spotcheck_round(project, document, seed, new_run=new_run)
-    tasks = create_spotcheck_tasks(project, document, directory, reviewer_a_id, reviewer_b_id, model=model)
+    tasks = create_spotcheck_tasks(project, document, directory, reviewer_a_id, reviewer_b_id, model=selected_model)
     for slot, task in tasks.items():
         write_json(directory / "tasks" / f"{slot}.json", task)
     request = {"status": "awaiting_host", "operation": "spotcheck",
                "directory": directory.relative_to(project).as_posix(),
-               "tasks": [_dispatch(tasks[slot], model) for slot in REVIEWERS]}
+               "tasks": [_dispatch(tasks[slot], selected_model, tier=selected_tier) for slot in REVIEWERS]}
     write_json(_request_path(project), request)
     return request
 

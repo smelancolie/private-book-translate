@@ -14,11 +14,14 @@ from private_translate.core.execution import (
 )
 from private_translate.core.language import load_language_package
 from private_translate.core.model import Document
-from private_translate.core.pipeline import DEFAULT_AGENT_MODEL, _translate_agent, run_project
+from private_translate.core.pipeline import _translate_agent, run_project
 from private_translate.core.project import create_project
 from private_translate.core.providers import ProviderCapabilities
 from private_translate.core.state import read_json, write_json
 from private_translate.formats.markdown import MarkdownAdapter
+
+
+TEST_AGENT_MODEL = "test-agent-model"
 
 
 class FakeProvider:
@@ -101,9 +104,9 @@ class AgentBackendTests(unittest.TestCase):
         task_path = create_translation_task(project, document.sections[0].section_id, "worker-a")
         task = load_translation_task(project, task_path.stem)
         executor = FakeAgentExecutor()
-        patch = executor.execute(task, model=DEFAULT_AGENT_MODEL)
+        patch = executor.execute(task, model=TEST_AGENT_MODEL)
         self.assertIn("natural Simplified Chinese", " ".join(executor.tasks[0]["translation_quality_rules"]))
-        self.assertEqual(executor.models, ["gpt-6-luna-max"])
+        self.assertEqual(executor.models, [TEST_AGENT_MODEL])
         validate_translation_patch(project, patch)
         merged = apply_translation_patch(project, patch)
         self.assertTrue(all(unit.target_text.startswith("Agent译文：") for unit in merged.units if unit.translatable))
@@ -129,7 +132,7 @@ class AgentBackendTests(unittest.TestCase):
         task = load_translation_task(project, task_path.stem)
         self.assertEqual(task["proper_noun_slice"], [entity])
         executor = FakeAgentExecutor(translations={unit.id: "{{pn:person_ada}}向读者问候。"})
-        patch = executor.execute(task, model=DEFAULT_AGENT_MODEL)
+        patch = executor.execute(task, model=TEST_AGENT_MODEL)
         validate_translation_patch(project, patch)
         merged = apply_translation_patch(project, patch)
         self.assertEqual(next(row for row in merged.units if row.id == unit.id).target_text, "艾达（Ada）向读者问候。")
@@ -185,7 +188,7 @@ class AgentBackendTests(unittest.TestCase):
 
         interrupted = InterruptAfterFirstBatch()
         with self.assertRaisesRegex(RuntimeError, "simulated worker interruption"):
-            _translate_agent(document, project, FakeProvider().capabilities, self.language, [], interrupted, DEFAULT_AGENT_MODEL)
+            _translate_agent(document, project, FakeProvider().capabilities, self.language, [], interrupted, TEST_AGENT_MODEL)
         accepted_chapter = document.sections[0].section_id
         accepted_files = list((project / "work" / "patches" / "translation").glob("*.json"))
         self.assertEqual(len(accepted_files), 1)
@@ -205,7 +208,7 @@ class AgentBackendTests(unittest.TestCase):
         document_path = project / "work" / "document.json"
         original = document_path.read_bytes()
         with self.assertRaisesRegex(ValueError, "Missing required units"):
-            _translate_agent(document, project, FakeProvider().capabilities, self.language, [], FakeAgentExecutor(partial=True), DEFAULT_AGENT_MODEL)
+            _translate_agent(document, project, FakeProvider().capabilities, self.language, [], FakeAgentExecutor(partial=True), TEST_AGENT_MODEL)
         self.assertEqual(document_path.read_bytes(), original)
 
     def test_stale_agent_patch_regenerates_task_from_current_canonical_state(self):
@@ -219,7 +222,7 @@ class AgentBackendTests(unittest.TestCase):
             write_json(path, current.to_dict())
 
         executor = FakeAgentExecutor(project, on_first=concurrent_change)
-        merged = _translate_agent(document, project, FakeProvider().capabilities, self.language, [], executor, DEFAULT_AGENT_MODEL)
+        merged = _translate_agent(document, project, FakeProvider().capabilities, self.language, [], executor, TEST_AGENT_MODEL)
         self.assertEqual(len(executor.tasks), 2)
         self.assertNotEqual(executor.tasks[0]["task_id"], executor.tasks[1]["task_id"])
         self.assertNotEqual(executor.tasks[0]["base_chapter_digest"], executor.tasks[1]["base_chapter_digest"])
@@ -228,11 +231,11 @@ class AgentBackendTests(unittest.TestCase):
     def test_agent_executor_receives_task_without_workspace_handle(self):
         project, document = self.project("# First\n\nThe river runs west.\n")
         executor = FakeAgentExecutor()
-        _translate_agent(document, project, FakeProvider().capabilities, self.language, [], executor, DEFAULT_AGENT_MODEL)
+        _translate_agent(document, project, FakeProvider().capabilities, self.language, [], executor, TEST_AGENT_MODEL)
         task = executor.tasks[0]
         self.assertNotIn("project_path", task)
         self.assertNotIn("document_path", task)
-        self.assertEqual(set(executor.models), {DEFAULT_AGENT_MODEL})
+        self.assertEqual(set(executor.models), {TEST_AGENT_MODEL})
         self.assertIn("candidate A/B/C and synthesize D", " ".join(task["translation_quality_rules"]))
 
 

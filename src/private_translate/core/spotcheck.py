@@ -20,7 +20,6 @@ STRATA = ("paragraph", "table", "figure", "formula", "caption_note")
 TARGET_CONFIDENCE = 0.80
 DEFECT_RATE = 0.10
 REVIEWERS = ("reviewer_1", "reviewer_2")
-DEFAULT_AGENT_SPOTCHECK_MODEL = "gpt-6-luna-max"
 QUALITY_FAMILY_CATEGORIES = {
     "proper_name", "polysemy", "terminology", "source_syntax",
     "mechanical_literalism", "dialogue_stiffness",
@@ -399,10 +398,12 @@ def _quality_rules(project: Path) -> list[str]:
 
 def create_spotcheck_tasks(
     project: Path, document: Document, directory: Path, reviewer_a_id: str,
-    reviewer_b_id: str, *, model: str = DEFAULT_AGENT_SPOTCHECK_MODEL,
+    reviewer_b_id: str, *, model: str,
 ) -> dict[str, dict]:
     if not reviewer_a_id.strip() or not reviewer_b_id.strip() or reviewer_a_id.casefold() == reviewer_b_id.casefold():
         raise ValueError("reviewer_a_id and reviewer_b_id must identify two distinct reviewers")
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("Spotcheck requires an explicit non-empty model name")
     sample = read_json(directory / "sample.json")
     _require_current_document(project, document)
     _validate_sample(sample, document, set())
@@ -593,8 +594,10 @@ def finalize_spotcheck_round(project: Path, document: Document, directory: Path)
 def run_agent_spotcheck_round(
     project: Path, document: Document, seed: int | None, reviewer_a_id: str, reviewer_b_id: str,
     executor_a: SpotcheckExecutor, executor_b: SpotcheckExecutor,
-    *, model: str = DEFAULT_AGENT_SPOTCHECK_MODEL, new_run: bool = False,
+    *, model: str, new_run: bool = False,
 ) -> dict:
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("Spotcheck requires an explicit non-empty model name")
     if reviewer_a_id.casefold() == reviewer_b_id.casefold():
         raise ValueError("reviewer_a_id and reviewer_b_id must be distinct")
     if executor_a is executor_b:

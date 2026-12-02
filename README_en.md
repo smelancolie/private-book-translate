@@ -20,11 +20,13 @@ Use `python -m unittest discover -s tests -v` for local validation. A small long
 
 After committing and pushing code that requires the large-book regression, confirm that GitHub has started the test. Once the other test jobs have completed, you may stop waiting and report each job's current status and the run URL. Leave the large-book test running on GitHub; a running test does not count as passed.
 
-### Codex / Host Integration
+### Host Integration and Tiered Model Routing
 
 The host drives the core directly through `private_translate.host`. When an Agent is needed, Python returns tasks to be executed without waiting for a model or host callback. After the host executes the tasks and submits JSON, it calls the core again to continue. Core exceptions propagate directly, and the host presents the errors.
 
-The repository's `AGENTS.md` includes the Codex dispatch steps: execute returned tasks with real `spawn_agent` / `followup_task` workers, and bind each logical identity to its actual worker. The existing `gpt-6-luna-max` selection maps to the `luna_worker` role with `gpt-6-luna` + `max`; pass the actual model name to the host API.
+The core supports **6-slot tiered model routing (`ModelRouting`)** with no hardcoded default fallback model:
+- **Balanced preset (`ModelRouting.balanced`, recommended default)**: routes `terminology` and `book_consistency` to the `fast` tier; `translation` to `standard` (or `strong` if `standard` is omitted); and `chapter_review`, `repair`, and `spotcheck` to `strong`.
+- **Economy preset (`ModelRouting.economy`)**: also routes initial `translation` to `fast`, keeping `chapter_review`, `repair`, and `spotcheck` on higher tiers for quality control.
 
 ```python
 from pathlib import Path
@@ -33,25 +35,26 @@ from private_translate.core.project import create_project
 from private_translate.core.pipeline import build_project, validate_project
 from private_translate.core.providers import ProviderCapabilities
 from private_translate.host import (
-    advance_host_run, get_host_request, get_project_status, list_projects,
-    submit_host_result, start_host_spotcheck, finish_host_spotcheck,
+    ModelRouting, advance_host_run, get_host_request, get_project_status,
+    list_projects, submit_host_result, start_host_spotcheck, finish_host_spotcheck,
 )
 
-capabilities = ProviderCapabilities("codex-host", "gpt-6-luna",
-    max_context_tokens=8000, max_output_tokens=2000,
-    supports_json_mode=True, supports_parallel_requests=True)
-# Declare the task budgets here; adjust them to the host's actual capabilities.
+# Declare concrete models and token budgets per tier.
+fast_caps = ProviderCapabilities("local-host", "your-fast-model", 8000, 1024, True, True)
+standard_caps = ProviderCapabilities("local-host", "your-standard-model", 16000, 2048, True, True)
+strong_caps = ProviderCapabilities("local-host", "your-strong-model", 32000, 4096, True, True)
+routing = ModelRouting.balanced(fast=fast_caps, standard=standard_caps, strong=strong_caps)
+
 project = create_project(Path("inputs/book.epub"))
 all_projects = list_projects()
 status = get_project_status(project)
-request = advance_host_run(project, capabilities=capabilities, bilingual=True,
-                           agent_model="gpt-6-luna", review_model="gpt-6-luna")
-# The Python call ends here; Codex dispatches real workers for request outside this call.
+request = advance_host_run(project, routing=routing, bilingual=True)
+# The Python call ends here; the host dispatches real workers according to model, tier, and worker_id.
 ```
 
-When `request["status"] == "awaiting_host"`, the host reads `task`, `model`, and `worker_id` from `tasks` and executes them with real host Agents. Terminology tasks return proposals according to `required_result_schema`; translation tasks return TranslationPatch; chapter reviews return ReviewEvidence; and book consistency tasks return issue evidence in the specified schema. Then call `submit_host_result(project, result)` to store the result validated by the core, followed by another call to `advance_host_run`. A `spotcheck_pending` response means candidate outputs have been built, but the two required spot-check rounds remain to be completed.
+When `request["status"] == "awaiting_host"`, the host reads `task`, `model`, `tier` (`fast` / `standard` / `strong`), and `worker_id` from `tasks` and executes them with matching real host Agents. Terminology tasks return proposals according to `required_result_schema`; translation and repair tasks return TranslationPatch; chapter reviews return ReviewEvidence; and book consistency tasks return issue evidence in the specified schema. Then call `submit_host_result(project, result)` to store the result validated by the core, followed by `advance_host_run(project)` (routing is persisted in `state/model-routing.json` and reused automatically). A `spotcheck_pending` response means candidate outputs have been built, but the two required spot-check rounds remain to be completed.
 
-`start_host_spotcheck(project, seed=17, reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id, model=host_spotcheck_model)` returns two SpotcheckTasks. Bind the reviewer IDs to two real, independent host workers. The host executes each task with its specified model and submits each SpotcheckEvidence result separately. Once both results are available, `finish_host_spotcheck` runs the existing evidence acceptance and scoring workflow. After completing a second round with a different seed, call `build_project` and `validate_project`.
+`start_host_spotcheck(project, seed=17, reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id)` inherits the project's saved `routing.spotcheck` model and tier by default (or accepts explicit `model=` / `routing=`) and returns two SpotcheckTasks. Bind the reviewer IDs to two real, independent host workers. The host executes each task with its specified model and submits each SpotcheckEvidence result separately. Once both results are available, `finish_host_spotcheck` runs the existing evidence acceptance and scoring workflow. After completing a second round with a different seed, call `build_project` and `validate_project`.
 
 `list_projects(projects_dir=Path("projects"))` lists valid translation project workspaces under `projects/` (containing a valid `project.json`) with live progress summaries while ignoring non-project clutter. `get_project_status(project)` returns `project_id`, the actual execution `status`, `unit_counts`, the handoff `host_status`, and `pending_task_ids`. A newly initialized workspace is `imported`; querying status does not parse the input or dispatch Agents. Units whose translation is complete are summarized by states such as `qa_pending` and `qa_passed`; other units use their translation status.
 
@@ -82,7 +85,7 @@ book.en-zh-Hans.bilingual.md
 
 ```python
 request = start_host_spotcheck(project, seed=17,
-    reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id, model="gpt-6-luna")
+    reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id)
 # After the host executes both tasks and submits the workers' JSON results:
 round_result = finish_host_spotcheck(project)
 # Repeat the handoff with a new seed=18; after the latest two rounds pass:

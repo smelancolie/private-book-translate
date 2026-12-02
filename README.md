@@ -20,11 +20,13 @@ python -m pip install -e .
 
 代码 commit、push 后，若需要大书回归，确认 GitHub 已开始执行大书测试，并等待其他测试任务完成，即可停止等待、报告各任务当前状态及运行链接。大书测试继续在 GitHub 上运行；运行中不算通过。
 
-### Codex / host integration
+### 宿主集成与分层模型路由（Host integration）
 
 宿主通过 `private_translate.host` 直接驱动 core。Python 在需要 Agent 时返回待执行任务，不等待模型或宿主回调；宿主执行任务并提交 JSON 后，再次调用 core 继续。正常 core 异常直接抛出，由宿主呈现错误。
 
-仓库的 `AGENTS.md` 已包含 Codex 调度步骤：用真实的 `spawn_agent` / `followup_task` worker 执行返回任务，并将逻辑身份绑定到实际 worker。现有 `gpt-6-luna-max` 选择对应 `luna_worker` 的 `gpt-6-luna` + `max`；传入 host API 的模型值为实际模型名。
+仓库支持按任务复杂度与工作量进行 **6 槽位分层模型路由（`ModelRouting`）**，不再写死任何默认模型名：
+- **均衡型预设（`ModelRouting.balanced`，默认推荐）**：`terminology`（术语提案）与 `book_consistency`（全书术语一致性核查）交给 `fast` 低级模型；`translation`（正文初翻）使用 `standard`（或未传 `standard` 时用 `strong`）；`chapter_review`（章节复核）、`repair`（定向修复）与 `spotcheck`（最终抽检）使用 `strong` 高级模型。
+- **省流型预设（`ModelRouting.economy`）**：连正文初翻也交给 `fast` 低级模型，再由 `strong` 高级模型完成复核、定向修复与两轮抽检兜底。
 
 ```python
 from pathlib import Path
@@ -33,25 +35,26 @@ from private_translate.core.project import create_project
 from private_translate.core.pipeline import build_project, validate_project
 from private_translate.core.providers import ProviderCapabilities
 from private_translate.host import (
-    advance_host_run, get_host_request, get_project_status, list_projects,
-    submit_host_result, start_host_spotcheck, finish_host_spotcheck,
+    ModelRouting, advance_host_run, get_host_request, get_project_status,
+    list_projects, submit_host_result, start_host_spotcheck, finish_host_spotcheck,
 )
 
-capabilities = ProviderCapabilities("codex-host", "gpt-6-luna",
-    max_context_tokens=8000, max_output_tokens=2000,
-    supports_json_mode=True, supports_parallel_requests=True)
-# 这里声明本次任务预算；根据实际宿主能力调整。
+# 按各层级实际模型与预算声明路由（具体模型名 + 档位标签）。
+fast_caps = ProviderCapabilities("local-host", "your-fast-model", 8000, 1024, True, True)
+standard_caps = ProviderCapabilities("local-host", "your-standard-model", 16000, 2048, True, True)
+strong_caps = ProviderCapabilities("local-host", "your-strong-model", 32000, 4096, True, True)
+routing = ModelRouting.balanced(fast=fast_caps, standard=standard_caps, strong=strong_caps)
+
 project = create_project(Path("inputs/book.epub"))
 all_projects = list_projects()
 status = get_project_status(project)
-request = advance_host_run(project, capabilities=capabilities, bilingual=True,
-                           agent_model="gpt-6-luna", review_model="gpt-6-luna")
-# Python 调用在此结束；Codex 在调用之外调度 request 中的真实 worker。
+request = advance_host_run(project, routing=routing, bilingual=True)
+# Python 调用在此结束；宿主按 request["tasks"] 中的 model、tier 与 worker_id 调度真实 worker。
 ```
 
-`request["status"] == "awaiting_host"` 时，宿主读取 `tasks` 中的 `task`、`model` 和 `worker_id`，用真实的宿主 Agent 执行：术语任务按 `required_result_schema` 返回提案，翻译任务返回 TranslationPatch，章节复核返回 ReviewEvidence，全书一致性任务返回指定 schema 的问题证据。随后调用 `submit_host_result(project, result)` 存储经过 core 校验的结果，再调用 `advance_host_run`。返回 `spotcheck_pending` 时，候选输出已经构建，仍需要现有两轮抽检。
+`request["status"] == "awaiting_host"` 时，宿主读取 `tasks` 中的 `task`、`model`、`tier`（`fast` / `standard` / `strong`）和 `worker_id`，用匹配该模型与档位的真实宿主 Agent 执行：术语任务按 `required_result_schema` 返回提案，翻译与修复任务返回 TranslationPatch，章节复核返回 ReviewEvidence，全书一致性任务返回指定 schema 的问题证据。随后调用 `submit_host_result(project, result)` 存储经过 core 校验的结果，再调用 `advance_host_run(project)`（路由已持久化在 `state/model-routing.json`，后续推进可自动沿用）。返回 `spotcheck_pending` 时，候选输出已经构建，仍需要现有两轮抽检。
 
-`start_host_spotcheck(project, seed=17, reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id, model=host_spotcheck_model)` 返回两个 SpotcheckTask。审阅者 ID 应绑定两个真实、独立的宿主 worker；宿主按任务指定的模型执行，并分别提交 SpotcheckEvidence。`finish_host_spotcheck` 在两份结果齐全后执行已有证据接收与评分流程。使用不同 seed 完成第二轮后，调用 `build_project` 和 `validate_project`。
+`start_host_spotcheck(project, seed=17, reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id)` 默认继承项目路由的 `spotcheck` 槽位模型与档位（也可显式传 `model=` 或 `routing=`），返回两个 SpotcheckTask。审阅者 ID 应绑定两个真实、独立的宿主 worker；宿主按任务指定的模型执行，并分别提交 SpotcheckEvidence。`finish_host_spotcheck` 在两份结果齐全后执行已有证据接收与评分流程。使用不同 seed 完成第二轮后，调用 `build_project` 和 `validate_project`。
 
 `list_projects(projects_dir=Path("projects"))` 列出 `projects/` 下所有含合法 `project.json` 的真实翻译项目并附带实时进度摘要，自动过滤非项目杂项。`get_project_status(project)` 返回 `project_id`、实际运行 `status`、`unit_counts`、交接 `host_status` 和 `pending_task_ids`。刚初始化的工作区为 `imported`；查询不会解析输入或派发 Agent。翻译完成的单元以 `qa_pending`、`qa_passed` 等状态汇总，其余单元使用 translation status。
 
@@ -82,7 +85,7 @@ book.en-zh-Hans.bilingual.md
 
 ```python
 request = start_host_spotcheck(project, seed=17,
-    reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id, model="gpt-6-luna")
+    reviewer_a_id=worker_a_id, reviewer_b_id=worker_b_id)
 # 宿主执行两份任务并提交 worker JSON 后：
 round_result = finish_host_spotcheck(project)
 # 用新 seed=18 重复上述交接；最近两轮通过后：

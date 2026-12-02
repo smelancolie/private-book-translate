@@ -8,7 +8,6 @@ import uuid
 
 from private_translate.core.model import Document, Section, TranslationUnit, content_hash
 from private_translate.core.spotcheck import (
-    DEFAULT_AGENT_SPOTCHECK_MODEL,
     STRATA,
     close_spotcheck_defect_families,
     create_spotcheck_round,
@@ -19,6 +18,9 @@ from private_translate.core.spotcheck import (
 )
 from private_translate.core.qa import _target_hash
 from private_translate.core.state import read_json, write_json
+
+
+TEST_SPOTCHECK_MODEL = "test-spotcheck-model"
 
 
 class FakeSpotcheckExecutor:
@@ -106,6 +108,7 @@ class AgentSpotcheckTests(unittest.TestCase):
         b = FakeSpotcheckExecutor("worker-b", before_execute=assert_a_evidence_is_not_on_disk)
         result = run_agent_spotcheck_round(
             self.project, self.document, 101, "agent:reviewer-a", "agent:reviewer-b", a, b,
+            model=TEST_SPOTCHECK_MODEL,
         )
         self.assertEqual(result["status"], "PASS")
         task_a, task_b = a.tasks[0], b.tasks[0]
@@ -117,7 +120,7 @@ class AgentSpotcheckTests(unittest.TestCase):
         directory = self.project / "qa" / "spotcheck" / "runs" / task_b["run_id"] / "round-0001"
         self.assertTrue((directory / "evidence" / "reviewer_1.json").is_file())
         self.assertTrue((directory / "evidence" / "reviewer_2.json").is_file())
-        self.assertEqual(a.models + b.models, [DEFAULT_AGENT_SPOTCHECK_MODEL] * 2)
+        self.assertEqual(a.models + b.models, [TEST_SPOTCHECK_MODEL] * 2)
         saved = Document.from_dict(read_json(self.project / "work" / "document.json"))
         self.assertEqual(target_before, {unit.id: unit.target_text for unit in saved.units})
         self.assertTrue(all(unit.qa_status == "passed" for unit in saved.units))
@@ -127,11 +130,20 @@ class AgentSpotcheckTests(unittest.TestCase):
     def test_same_reviewer_or_worker_is_rejected(self):
         worker = FakeSpotcheckExecutor("one-worker")
         with self.assertRaisesRegex(ValueError, "distinct"):
-            run_agent_spotcheck_round(self.project, self.document, 101, "same", "same", worker, FakeSpotcheckExecutor("b"))
+            run_agent_spotcheck_round(
+                self.project, self.document, 101, "same", "same", worker, FakeSpotcheckExecutor("b"),
+                model=TEST_SPOTCHECK_MODEL,
+            )
         with self.assertRaisesRegex(ValueError, "independent executor"):
-            run_agent_spotcheck_round(self.project, self.document, 101, "a", "b", worker, worker)
+            run_agent_spotcheck_round(
+                self.project, self.document, 101, "a", "b", worker, worker,
+                model=TEST_SPOTCHECK_MODEL,
+            )
         with self.assertRaisesRegex(ValueError, "independent workers"):
-            run_agent_spotcheck_round(self.project, self.document, 101, "a", "b", worker, FakeSpotcheckExecutor("one-worker"))
+            run_agent_spotcheck_round(
+                self.project, self.document, 101, "a", "b", worker, FakeSpotcheckExecutor("one-worker"),
+                model=TEST_SPOTCHECK_MODEL,
+            )
 
     def test_worker_identity_is_required(self):
         class AnonymousExecutor:
@@ -141,6 +153,7 @@ class AgentSpotcheckTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent workers"):
             run_agent_spotcheck_round(
                 self.project, self.document, 101, "a", "b", AnonymousExecutor(), FakeSpotcheckExecutor("worker-b"),
+                model=TEST_SPOTCHECK_MODEL,
             )
 
     def test_invalid_evidence_is_rejected_without_partial_persistence(self):
@@ -154,6 +167,7 @@ class AgentSpotcheckTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "score every assigned sample"):
             run_agent_spotcheck_round(
                 self.project, self.document, 909, "a", "b", InvalidExecutor("worker-a"), FakeSpotcheckExecutor("worker-b"),
+                model=TEST_SPOTCHECK_MODEL,
             )
         run_root = self.project / "qa" / "spotcheck" / "runs"
         run_id = read_json(self.project / "qa" / "spotcheck" / "active.json")["run_id"]
@@ -163,7 +177,7 @@ class AgentSpotcheckTests(unittest.TestCase):
 
     def test_spotcheck_evidence_rejects_stale_sample_target_hash(self):
         directory = create_spotcheck_round(self.project, self.document, 303)
-        tasks = create_spotcheck_tasks(self.project, self.document, directory, "a", "b")
+        tasks = create_spotcheck_tasks(self.project, self.document, directory, "a", "b", model=TEST_SPOTCHECK_MODEL)
         task = tasks["reviewer_1"]
         sample = task["assigned_samples"][0]
         evidence = {
@@ -181,13 +195,17 @@ class AgentSpotcheckTests(unittest.TestCase):
 
     def test_thresholds_stay_at_average_92_minimum_88_zero_style_debt(self):
         a, b = FakeSpotcheckExecutor("worker-a", score=90), FakeSpotcheckExecutor("worker-b", score=92)
-        result = run_agent_spotcheck_round(self.project, self.document, 404, "a", "b", a, b)
+        result = run_agent_spotcheck_round(
+            self.project, self.document, 404, "a", "b", a, b, model=TEST_SPOTCHECK_MODEL,
+        )
         self.assertEqual(result["status"], "FAIL")
         self.assertEqual(result["scores"]["reviewer_1"]["average"], 90)
 
     def test_defect_requires_full_book_closure_and_new_seed_before_two_passes(self):
         a, b = FakeSpotcheckExecutor("worker-a", finding=True), FakeSpotcheckExecutor("worker-b")
-        defect = run_agent_spotcheck_round(self.project, self.document, 505, "a", "b", a, b)
+        defect = run_agent_spotcheck_round(
+            self.project, self.document, 505, "a", "b", a, b, model=TEST_SPOTCHECK_MODEL,
+        )
         self.assertEqual(defect["round_status"], "DEFECT_FOUND")
         first_dir = next((self.project / "qa" / "spotcheck" / "runs").glob("*/round-0001"))
         sample = read_json(first_dir / "sample.json")
@@ -231,8 +249,14 @@ class AgentSpotcheckTests(unittest.TestCase):
         self.assertFalse((self.project.parent / ".knowledge").exists())
         self.assertFalse((self.project.parent / "knowledge").exists())
 
-        third = run_agent_spotcheck_round(self.project, self.document, 606, "a", "b", FakeSpotcheckExecutor("worker-a"), FakeSpotcheckExecutor("worker-b"))
-        fourth = run_agent_spotcheck_round(self.project, self.document, 707, "a", "b", FakeSpotcheckExecutor("worker-a"), FakeSpotcheckExecutor("worker-b"))
+        third = run_agent_spotcheck_round(
+            self.project, self.document, 606, "a", "b", FakeSpotcheckExecutor("worker-a"), FakeSpotcheckExecutor("worker-b"),
+            model=TEST_SPOTCHECK_MODEL,
+        )
+        fourth = run_agent_spotcheck_round(
+            self.project, self.document, 707, "a", "b", FakeSpotcheckExecutor("worker-a"), FakeSpotcheckExecutor("worker-b"),
+            model=TEST_SPOTCHECK_MODEL,
+        )
         self.assertEqual((third["status"], fourth["status"]), ("PASS", "PASS"))
         result = validate_spotcheck(self.project, self.document)
         self.assertEqual([round_["status"] for round_ in result["rounds"]], ["DEFECT_FOUND", "PASS", "PASS"])
