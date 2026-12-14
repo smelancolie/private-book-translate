@@ -10,9 +10,11 @@ import subprocess
 from typing import Protocol
 import uuid
 
+from .batching import ensure_task_budget, provider_budgets, task_input_tokens
 from .language import load_language_package
 from .model import Document, TranslationUnit, content_hash
 from .project import defect_knowledge_path, load_defect_knowledge_rules
+from .providers import ProviderCapabilities
 from .qa import validate_qa
 from .state import read_json, write_json
 
@@ -420,6 +422,40 @@ def _quality_rules(project: Path) -> list[str]:
     return load_defect_knowledge_rules(project)
 
 
+def _build_spotcheck_task(
+    project: Path, sample: dict, language: dict, slot: str, reviewer_id: str,
+    assigned_samples: list[dict], *, model: str,
+    batch_index: int | None = None, batch_count: int | None = None,
+) -> dict:
+    task = {
+        "schema_version": 1, "task_type": "spotcheck", "task_id": str(uuid.uuid4()),
+        "run_id": sample["run_id"], "round_id": sample["round_id"],
+        "round": sample["round"], "seed": sample["seed"], "reviewer_id": reviewer_id,
+        "reviewer_slot": slot, "requested_backend": 1, "actual_backend": 1, "model": model,
+        "assigned_samples": assigned_samples,
+        "source_hashes": {item["unit_id"]: item["source_hash"] for item in assigned_samples},
+        "target_hashes": {item["unit_id"]: item["target_hash"] for item in assigned_samples},
+        "rubric": language["review_rubric"] + (
+            "\n\nScore every assigned target from 0 to 100. Report style_debt_count and concrete findings. "
+            "Use severity='blocking' ONLY for genuine fidelity/omission/addition/terminology defects, obvious mechanical literalism/source-syntax/dialogue stiffness (style_debt > 0), or units scoring below 88. "
+            "Either omit minor stylistic preferences from findings entirely, or include them with explicit severity='advisory' (never omit the severity field on a finding, because missing severity defaults to 'blocking'); advisory notes do not trigger a full-book rework loop. "
+            "Each blocking finding must name a reusable family and category; blocking quality categories require a general reusable_rule. "
+            "Do not edit targets or any project state. Return only SpotcheckEvidence."
+        ),
+        "quality_rules": _quality_rules(project),
+        "score_schema": {
+            "score_min": 0, "score_max": 100, "average_min_for_pass": 92,
+            "lowest_min_for_pass": 88, "style_debt_count_for_pass": 0,
+            "finding_categories": sorted(FINDING_CATEGORIES),
+        },
+        "required_evidence_schema": SPOTCHECK_EVIDENCE_SCHEMA,
+    }
+    if batch_count is not None and batch_count > 1:
+        task["batch_index"] = batch_index
+        task["batch_count"] = batch_count
+    return task
+
+
 def create_spotcheck_tasks(
     project: Path, document: Document, directory: Path, reviewer_a_id: str,
     reviewer_b_id: str, *, model: str,
@@ -435,47 +471,86 @@ def create_spotcheck_tasks(
     reviewer_ids = {REVIEWERS[0]: reviewer_a_id, REVIEWERS[1]: reviewer_b_id}
     tasks = {}
     for slot, reviewer_id in reviewer_ids.items():
-        assigned_ids = sample["reviewer_unit_ids"][slot]
-        assigned_id_set = set(assigned_ids)
+        assigned_id_set = set(sample["reviewer_unit_ids"][slot])
         assigned_samples = [item for item in sample["samples"] if item["unit_id"] in assigned_id_set]
-        task = {
-            "schema_version": 1, "task_type": "spotcheck", "task_id": str(uuid.uuid4()),
-            "run_id": sample["run_id"], "round_id": sample["round_id"],
-            "round": sample["round"], "seed": sample["seed"], "reviewer_id": reviewer_id,
-            "reviewer_slot": slot, "requested_backend": 1, "actual_backend": 1, "model": model,
-            "assigned_samples": assigned_samples,
-            "source_hashes": {item["unit_id"]: item["source_hash"] for item in assigned_samples},
-            "target_hashes": {item["unit_id"]: item["target_hash"] for item in assigned_samples},
-            "rubric": language["review_rubric"] + (
-                "\n\nScore every assigned target from 0 to 100. Report style_debt_count and concrete findings. "
-                "Use severity='blocking' ONLY for genuine fidelity/omission/addition/terminology defects, obvious mechanical literalism/source-syntax/dialogue stiffness (style_debt > 0), or units scoring below 88. "
-                "Use severity='advisory' (or omit) for minor stylistic preferences on already-natural passages scoring >= 88 with zero style debt; advisory notes do not trigger a full-book rework loop. "
-                "Each blocking finding must name a reusable family and category; blocking quality categories require a general reusable_rule. "
-                "Do not edit targets or any project state. Return only SpotcheckEvidence."
-            ),
-            "quality_rules": _quality_rules(project),
-            "score_schema": {
-                "score_min": 0, "score_max": 100, "average_min_for_pass": 92,
-                "lowest_min_for_pass": 88, "style_debt_count_for_pass": 0,
-                "finding_categories": sorted(FINDING_CATEGORIES),
-            },
-            "required_evidence_schema": SPOTCHECK_EVIDENCE_SCHEMA,
-        }
-        tasks[slot] = task
+        tasks[slot] = _build_spotcheck_task(project, sample, language, slot, reviewer_id, assigned_samples, model=model)
     return tasks
+
+
+def create_spotcheck_task_batches(
+    project: Path, document: Document, directory: Path, reviewer_a_id: str,
+    reviewer_b_id: str, *, model: str, capabilities: ProviderCapabilities | None = None,
+) -> dict[str, list[dict]]:
+    """Create budget-checked SpotcheckTasks per reviewer, splitting into batches when needed."""
+    single_tasks = create_spotcheck_tasks(project, document, directory, reviewer_a_id, reviewer_b_id, model=model)
+    if capabilities is None:
+        return {slot: [task] for slot, task in single_tasks.items()}
+    sample = read_json(directory / "sample.json")
+    language = load_language_package(document.source_language, document.target_language)
+    budget = provider_budgets(capabilities, language)["review_batch_target_tokens"]
+    reviewer_ids = {REVIEWERS[0]: reviewer_a_id, REVIEWERS[1]: reviewer_b_id}
+    batched: dict[str, list[dict]] = {}
+    for slot, full_task in single_tasks.items():
+        if task_input_tokens(full_task) <= budget:
+            batched[slot] = [full_task]
+            continue
+        all_samples = full_task["assigned_samples"]
+        groups: list[list[dict]] = []
+        current: list[dict] = []
+        for item in all_samples:
+            candidate_group = [*current, item]
+            draft = _build_spotcheck_task(
+                project, sample, language, slot, reviewer_ids[slot], candidate_group,
+                model=model, batch_index=len(all_samples) - 1, batch_count=len(all_samples),
+            )
+            if task_input_tokens(draft) <= budget:
+                current = candidate_group
+                continue
+            if not current:
+                raise ValueError(
+                    f"Spotcheck sample {item['unit_id']} exceeds the configured review input budget ({task_input_tokens(draft)} > {budget})"
+                )
+            groups.append(current)
+            solo = _build_spotcheck_task(
+                project, sample, language, slot, reviewer_ids[slot], [item],
+                model=model, batch_index=len(all_samples) - 1, batch_count=len(all_samples),
+            )
+            ensure_task_budget(solo, budget)
+            current = [item]
+        if current:
+            groups.append(current)
+        slot_tasks = []
+        for index, group in enumerate(groups):
+            task = _build_spotcheck_task(
+                project, sample, language, slot, reviewer_ids[slot], group,
+                model=model, batch_index=index, batch_count=len(groups),
+            )
+            ensure_task_budget(task, budget)
+            slot_tasks.append(task)
+        batched[slot] = slot_tasks
+    return batched
 
 
 def _validate_spotcheck_task(task: dict, sample: dict, document: Document) -> None:
     expected = set(sample["reviewer_unit_ids"].get(task.get("reviewer_slot"), []))
     assigned = task.get("assigned_samples")
+    assigned_ids = {item.get("unit_id") for item in assigned} if isinstance(assigned, list) else set()
+    batch_count = task.get("batch_count", 1)
+    batch_index = task.get("batch_index", 0)
+    if (
+        not isinstance(batch_count, int) or isinstance(batch_count, bool) or batch_count < 1
+        or not isinstance(batch_index, int) or isinstance(batch_index, bool) or not 0 <= batch_index < batch_count
+    ):
+        raise ValueError("SpotcheckTask batch metadata is invalid")
+    coverage_ok = (assigned_ids == expected) if batch_count == 1 else (bool(assigned_ids) and assigned_ids.issubset(expected))
     if (
         task.get("schema_version") != 1 or task.get("task_type") != "spotcheck"
         or not isinstance(task.get("task_id"), str) or not task["task_id"].strip()
         or task.get("run_id") != sample["run_id"] or task.get("round_id") != sample["round_id"]
         or task.get("round") != sample["round"] or task.get("seed") != sample["seed"]
         or task.get("reviewer_slot") not in REVIEWERS or not task.get("reviewer_id")
-        or not isinstance(assigned, list) or {item.get("unit_id") for item in assigned} != expected
-        or len(assigned) != len(expected) or not expected
+        or not isinstance(assigned, list) or not assigned or len(assigned_ids) != len(assigned)
+        or not coverage_ok or not expected
     ):
         raise ValueError("SpotcheckTask identity or assigned sample set is invalid")
     sample_by_id = {item["unit_id"]: item for item in sample["samples"]}
@@ -549,17 +624,62 @@ def accept_spotcheck_evidence_pair(
 ) -> None:
     if set(tasks) != set(REVIEWERS) or set(evidence_by_slot) != set(REVIEWERS):
         raise ValueError("Spotcheck acceptance requires both independent reviewer tasks and evidence")
-    if tasks[REVIEWERS[0]]["reviewer_id"].casefold() == tasks[REVIEWERS[1]]["reviewer_id"].casefold():
-        raise ValueError("reviewer_a_id and reviewer_b_id must be distinct")
+    accept_spotcheck_evidence_batches(
+        project, document, directory,
+        {slot: [tasks[slot]] for slot in REVIEWERS},
+        {slot: [evidence_by_slot[slot]] for slot in REVIEWERS},
+    )
+
+
+def accept_spotcheck_evidence_batches(
+    project: Path, document: Document, directory: Path,
+    tasks_by_slot: dict[str, list[dict]], evidence_by_slot: dict[str, list[dict]],
+) -> None:
+    if set(tasks_by_slot) != set(REVIEWERS) or set(evidence_by_slot) != set(REVIEWERS):
+        raise ValueError("Spotcheck acceptance requires both independent reviewer tasks and evidence")
+    sample = read_json(directory / "sample.json")
+    reviewer_ids = {}
     for slot in REVIEWERS:
-        validate_spotcheck_evidence_current(project, document, directory, tasks[slot], evidence_by_slot[slot])
+        slot_tasks = tasks_by_slot[slot]
+        slot_evidence = evidence_by_slot[slot]
+        if not slot_tasks or len(slot_tasks) != len(slot_evidence):
+            raise ValueError(f"Spotcheck batch tasks and evidence count mismatch for {slot}")
+        expected_ids = set(sample["reviewer_unit_ids"][slot])
+        seen_ids: set[str] = set()
+        slot_reviewer = slot_tasks[0]["reviewer_id"]
+        for task, evidence in zip(slot_tasks, slot_evidence, strict=True):
+            if task["reviewer_id"].casefold() != slot_reviewer.casefold():
+                raise ValueError(f"Spotcheck batches for {slot} must share one reviewer_id")
+            validate_spotcheck_evidence_current(project, document, directory, task, evidence)
+            batch_ids = {item["unit_id"] for item in task["assigned_samples"]}
+            if seen_ids & batch_ids:
+                raise ValueError(f"Duplicate spotcheck sample across batches for {slot}")
+            seen_ids.update(batch_ids)
+        if seen_ids != expected_ids:
+            raise ValueError(f"Spotcheck batches for {slot} must cover every assigned sample exactly once")
+        reviewer_ids[slot] = slot_reviewer
+    if reviewer_ids[REVIEWERS[0]].casefold() == reviewer_ids[REVIEWERS[1]].casefold():
+        raise ValueError("reviewer_a_id and reviewer_b_id must be distinct")
+
     tasks_dir = directory / "tasks"
     evidence_dir = directory / "evidence"
     tasks_dir.mkdir(parents=True, exist_ok=True)
     evidence_dir.mkdir(parents=True, exist_ok=True)
     for slot in REVIEWERS:
-        write_json(tasks_dir / f"{slot}.json", tasks[slot])
-        write_json(evidence_dir / f"{slot}.json", evidence_by_slot[slot])
+        slot_tasks = tasks_by_slot[slot]
+        slot_evidence = evidence_by_slot[slot]
+        if len(slot_tasks) == 1:
+            write_json(tasks_dir / f"{slot}.json", slot_tasks[0])
+            write_json(evidence_dir / f"{slot}.json", slot_evidence[0])
+            (tasks_dir / f"{slot}.manifest.json").unlink(missing_ok=True)
+        else:
+            batch_names = []
+            for index, (task, evidence) in enumerate(zip(slot_tasks, slot_evidence, strict=True), start=1):
+                name = f"{slot}-batch-{index:04d}.json"
+                batch_names.append(name)
+                write_json(tasks_dir / name, task)
+                write_json(evidence_dir / name, evidence)
+            write_json(tasks_dir / f"{slot}.manifest.json", {"slot": slot, "batches": batch_names})
 
 
 def _family_requirements(reviewers: list[dict], sample_by_id: dict[str, dict] | None = None) -> dict[str, dict]:
@@ -601,18 +721,49 @@ def finalize_spotcheck_round(project: Path, document: Document, directory: Path)
     _require_current_document(project, document)
     sample = read_json(directory / "sample.json")
     reviewers = []
+    evidence_task_ids = []
     for slot in REVIEWERS:
-        task = read_json(directory / "tasks" / f"{slot}.json")
-        evidence = read_json(directory / "evidence" / f"{slot}.json")
-        validate_spotcheck_evidence_current(project, document, directory, task, evidence)
-        reviewers.append({
-            "slot": slot, "reviewer_id": task["reviewer_id"], "scores": evidence["scores"],
-            "style_debt_count": evidence["style_debt_count"], "findings": evidence["findings"],
-        })
+        manifest_path = directory / "tasks" / f"{slot}.manifest.json"
+        if manifest_path.is_file():
+            batch_names = read_json(manifest_path)["batches"]
+            merged_scores = {}
+            merged_findings = []
+            merged_debt = 0
+            reviewer_id = None
+            expected_ids = set(sample["reviewer_unit_ids"][slot])
+            for name in batch_names:
+                task = read_json(directory / "tasks" / name)
+                evidence = read_json(directory / "evidence" / name)
+                validate_spotcheck_evidence_current(project, document, directory, task, evidence)
+                if reviewer_id is None:
+                    reviewer_id = task["reviewer_id"]
+                elif task["reviewer_id"].casefold() != reviewer_id.casefold():
+                    raise ValueError(f"Spotcheck batches for {slot} have mismatched reviewer_id")
+                if set(merged_scores) & set(evidence["scores"]):
+                    raise ValueError(f"Duplicate spotcheck score across batches for {slot}")
+                merged_scores.update(evidence["scores"])
+                merged_findings.extend(evidence["findings"])
+                merged_debt += evidence["style_debt_count"]
+                evidence_task_ids.append(task["task_id"])
+            if set(merged_scores) != expected_ids or reviewer_id is None:
+                raise ValueError(f"Spotcheck batches for {slot} do not cover all assigned samples")
+            reviewers.append({
+                "slot": slot, "reviewer_id": reviewer_id, "scores": merged_scores,
+                "style_debt_count": merged_debt, "findings": merged_findings,
+            })
+        else:
+            task = read_json(directory / "tasks" / f"{slot}.json")
+            evidence = read_json(directory / "evidence" / f"{slot}.json")
+            validate_spotcheck_evidence_current(project, document, directory, task, evidence)
+            evidence_task_ids.append(task["task_id"])
+            reviewers.append({
+                "slot": slot, "reviewer_id": task["reviewer_id"], "scores": evidence["scores"],
+                "style_debt_count": evidence["style_debt_count"], "findings": evidence["findings"],
+            })
     review_record = {
         "run_id": sample["run_id"], "round_id": sample["round_id"],
         "round": sample["round"], "seed": sample["seed"], "reviewers": reviewers,
-        "evidence_task_ids": [read_json(directory / "tasks" / f"{slot}.json")["task_id"] for slot in REVIEWERS],
+        "evidence_task_ids": evidence_task_ids,
     }
     write_json(directory / "reviews.json", review_record)
     sample_by_id = {item["unit_id"]: item for item in sample["samples"]}

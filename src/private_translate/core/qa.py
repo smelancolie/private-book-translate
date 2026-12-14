@@ -721,27 +721,27 @@ def run_book_consistency_agent(
             and report.get("review_config") == review_config):
         return document
     active = report.get("active_round")
-    if (active is None and report.get("status") == "PASS" and report.get("actual_backend") == 1
-            and report.get("glossary_hash") == glossary_hash
-            and report.get("review_config") == review_config
+    rounds_list = report.get("rounds", [])
+    has_reusable_pass = (
+        report.get("status") in {"PASS", "STALE"}
+        and report.get("actual_backend") == 1
+        and report.get("glossary_hash") == glossary_hash
+        and report.get("review_config") == review_config
+        and bool(rounds_list)
+        and rounds_list[-1].get("status") == "PASS"
+    )
+    if (active is None and has_reusable_pass
             and report.get("term_scope_hash") == term_scope_hash
             and not consistency_issues(translated, glossary)):
+        report["status"] = "PASS"
         report["target_hash"] = target_hash
+        report.pop("stale_chapters", None)
         write_json(report_path, report)
         return document
     if active is None:
         issues, candidates = _consistency_candidates(project, translated, glossary)
         issue_unit_ids = {issue.get("unit_id") for issue in issues if issue.get("unit_id")}
-        reusable_terms = (
-            report.get("passed_term_hashes", {})
-            if (
-                report.get("status") == "PASS"
-                and report.get("actual_backend") == 1
-                and report.get("glossary_hash") == glossary_hash
-                and report.get("review_config") == review_config
-            )
-            else {}
-        )
+        reusable_terms = report.get("passed_term_hashes", {}) if has_reusable_pass else {}
         by_id = {unit.id: unit for unit in translated}
         active = {"round": len(report["rounds"]) + 1, "phase": "review", "task_ids": [],
                   "target_hash": target_hash, "glossary_hash": glossary_hash,

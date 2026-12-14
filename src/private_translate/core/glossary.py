@@ -10,6 +10,7 @@ import tempfile
 import uuid
 
 from .batching import provider_budgets, task_input_tokens, translation_batches
+from .language import load_language_package
 from .model import Document, TranslationUnit
 from .providers import ProviderCapabilities
 from .state import read_json, write_json
@@ -17,11 +18,6 @@ from .state import read_json, write_json
 
 FIELDS = ("source", "preferred_translation", "category", "status", "first_occurrence", "occurrence_count", "notes", "forbidden_translations")
 _MARKERS = re.compile(r"⟦/?[PK]\d+⟧")
-_NAMES = re.compile(r"\b(?!(?i:a|an|but|chapter|follow|he|how|i|it|next|she|the|this|that|then|they|we|when|where|who|you)\b)[A-Z][a-z]+(?:[-'][A-Za-z]+)?(?:\s+(?:(?:of|the|and|for|in|to|by)\s+)?[A-Z][a-z]+(?:[-'][A-Za-z]+)?){0,2}\b")
-_SPECIALIST = re.compile(r"\b(?:[A-Z]{2,}(?:-[A-Z]{2,})*|[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]+)\b")
-_WORDS = re.compile(r"[A-Za-z][A-Za-z'-]*")
-_STOP = {"a", "an", "and", "as", "at", "but", "by", "chapter", "figure", "for", "he", "here", "i", "if", "in", "introduction", "it", "next", "of", "on", "or", "part", "preface", "section", "she", "table", "that", "the", "then", "there", "this", "to", "volume", "we", "when", "where", "which", "who", "why", "you"}
-_TERM_ENDINGS = ("ance", "ence", "ics", "ing", "ism", "ity", "ization", "ment", "ology", "sion", "tion")
 
 
 def _read_rows(path: Path) -> list[dict[str, str]]:
@@ -58,7 +54,15 @@ def load_glossary(path: Path) -> list[dict[str, str]]:
     return result
 
 
-def discover_candidates(document: Document) -> list[dict]:
+def discover_candidates(document: Document, language: dict | None = None) -> list[dict]:
+    active_language = language or load_language_package(document.source_language, document.target_language)
+    discovery = active_language["terminology_discovery"]
+    names_re = re.compile(discovery["names_pattern"])
+    specialist_re = re.compile(discovery["specialist_pattern"])
+    words_re = re.compile(discovery["words_pattern"])
+    stopwords = {word.casefold() for word in discovery["stopwords"]}
+    connectors = {word.casefold() for word in discovery["connectors"]}
+    term_endings = tuple(discovery["term_endings"])
     found: dict[str, dict] = {}
 
     def record(source: str, category: str, unit: TranslationUnit, text: str, start: int, count: int = 1) -> None:
@@ -89,28 +93,27 @@ def discover_candidates(document: Document) -> list[dict]:
         if not unit.translatable:
             continue
         text = _MARKERS.sub("", unit.source_text)
-        for match in _NAMES.finditer(text):
+        for match in names_re.finditer(text):
             source = match.group(0)
             words = source.split()
-            if words[0].casefold() in _STOP:
+            if words[0].casefold() in stopwords:
                 continue
             if len(words) == 1:
                 prefix = text[:match.start()].rstrip()
                 if not prefix or prefix[-1] in ".!?。！？\n":
                     continue
-            connectors = {"of", "the", "and", "for", "in", "to", "by"}
             category = "book_concept" if any(word.casefold() in connectors for word in words) else "proper_name"
             record(source, category, unit, text, match.start())
-        for match in _SPECIALIST.finditer(text):
+        for match in specialist_re.finditer(text):
             record(match.group(0), "specialist_term", unit, text, match.start())
-        words = list(_WORDS.finditer(text))
+        words = list(words_re.finditer(text))
         for size in (2, 3):
             for index in range(len(words) - size + 1):
                 group = words[index:index + size]
                 source = " ".join(word.group(0) for word in group)
-                if not any(group_word.group(0).casefold().endswith(_TERM_ENDINGS) for group_word in group):
+                if not any(group_word.group(0).casefold().endswith(term_endings) for group_word in group):
                     continue
-                if sum(group_word.group(0).casefold() not in _STOP for group_word in group) < 2:
+                if sum(group_word.group(0).casefold() not in stopwords for group_word in group) < 2:
                     continue
                 record(source, "specialist_term", unit, text, group[0].start())
 
@@ -244,12 +247,7 @@ def _terminology_task(
             ],
             "batch": {"index": batch_index, "count": batch_count},
         },
-        "rubric": (
-            "Propose one consistent, concise Simplified Chinese glossary translation for every supplied English term. "
-            "Use the local occurrence context, preserve proper names where appropriate, and return the exact source key. "
-            "These are unapproved proposals for human review; do not imply approval.\n\n"
-            + language["language_rules"]["terminology"]
-        ),
+        "rubric": language["terminology_proposal_rubric"],
         "required_result_schema": _TERMINOLOGY_RESULT_SCHEMA,
     }
 
@@ -440,7 +438,7 @@ def prepare_terminology(
     glossary_dir = project / "glossary"
     candidate_path = glossary_dir / "candidates.csv"
     terms_path = glossary_dir / "terms.csv"
-    discovered = discover_candidates(document)
+    discovered = discover_candidates(document, language=language)
     write_json(glossary_dir / "occurrences.json", {"terms": discovered})
 
     by_source = _candidate_rows_by_source(candidate_path)

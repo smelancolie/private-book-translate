@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from lxml import etree
 
+from private_translate.core.batching import merge_split_units
 from private_translate.core.model import AssetReference, Document, Section, TranslationUnit, content_hash, content_hash_bytes, update_document_fingerprints
 
 
@@ -318,7 +319,31 @@ class EpubAdapter:
                 sections.append(Section(section_id, title, {"item_href": item["path"]}))
             processed = set()
             nav_path = manifest[nav_id]["path"]
+            xhtml_manifest_paths = {
+                item["path"] for item in manifest.values()
+                if item["media_type"] == "application/xhtml+xml"
+            }
             content_paths = list(dict.fromkeys([manifest[item_id]["path"] for item_id in spine_ids] + [nav_path]))
+            seen_paths = set(content_paths)
+            scan_index = 0
+            while scan_index < len(content_paths):
+                current_path = content_paths[scan_index]
+                scan_index += 1
+                current_root = xhtml.get(current_path)
+                if current_root is None:
+                    continue
+                for element in current_root.iter():
+                    for attr in ("href", "src", "data"):
+                        raw_ref = element.get(attr)
+                        if not raw_ref:
+                            continue
+                        parsed_ref = urlsplit(raw_ref)
+                        if parsed_ref.scheme or parsed_ref.netloc or not parsed_ref.path or raw_ref.startswith("data:"):
+                            continue
+                        resolved_ref = _resolve_href(current_path, parsed_ref.path)
+                        if resolved_ref in xhtml_manifest_paths and resolved_ref not in seen_paths:
+                            seen_paths.add(resolved_ref)
+                            content_paths.append(resolved_ref)
             for content_index, item_path in enumerate(content_paths):
                 if item_path in processed:
                     continue
@@ -327,7 +352,8 @@ class EpubAdapter:
                 section_index = spine_path_ids.get(item_path)
                 if section_index is None:
                     section_id = f"supplement-{content_index + 1:04d}"
-                    title = Path(item_path).stem
+                    headings = root.xpath(".//*[local-name()='h1' or local-name()='h2' or local-name()='h3']")
+                    title = _text(headings[0]).strip() if headings else Path(item_path).stem
                     sections.append(Section(section_id, title, {"item_href": item_path}))
                 else:
                     section_id = f"spine-{section_index + 1:04d}"
@@ -429,8 +455,9 @@ class EpubAdapter:
         if source_path is None:
             raise ValueError("EPUB rendering requires the preserved source EPUB path")
         target_language = document.target_language
+        rendered_units = merge_split_units(document.units)
         by_path = {}
-        for unit in document.units:
+        for unit in rendered_units:
             kind = unit.locator.get("kind")
             if kind in {"epub_block", "epub_attribute"} and unit.target_text is not None:
                 by_path.setdefault(unit.locator["item_path"], []).append(unit)
@@ -517,7 +544,7 @@ class EpubAdapter:
 
             if package_path in names:
                 package = etree.fromstring(source.read(package_path), _parser())
-                for unit in document.units:
+                for unit in rendered_units:
                     if unit.locator.get("kind") != "epub_title" or unit.target_text is None:
                         continue
                     title = package.xpath(unit.locator["xpath"])[0]

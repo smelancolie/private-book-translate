@@ -29,9 +29,10 @@ from .core.routing import (
 )
 from .core.spotcheck import (
     REVIEWERS, STRATA, _round_dirs, _run_directory, _stratum,
-    accept_spotcheck_evidence_pair, close_spotcheck_defect_families,
-    create_spotcheck_round, create_spotcheck_tasks, finalize_spotcheck_round,
-    validate_spotcheck_evidence_current,
+    accept_spotcheck_evidence_batches, accept_spotcheck_evidence_pair,
+    close_spotcheck_defect_families, create_spotcheck_round,
+    create_spotcheck_task_batches, create_spotcheck_tasks,
+    finalize_spotcheck_round, validate_spotcheck_evidence_current,
 )
 from .core.state import read_json, write_json
 
@@ -256,30 +257,32 @@ def advance_host_run(
 def start_host_spotcheck(
     project: Path, *, seed: int, reviewer_a_id: str, reviewer_b_id: str,
     model: str | None = None, tier: str | None = None,
-    routing: ModelRouting | None = None, new_run: bool = False,
-    planned_rounds: int | None = None,
+    routing: ModelRouting | None = None, capabilities: ProviderCapabilities | None = None,
+    new_run: bool = False, planned_rounds: int | None = None,
 ) -> dict:
-    """Export two tasks; reviewer IDs must identify two distinct host workers."""
+    """Export budget-checked spotcheck tasks; reviewer IDs must identify two distinct host workers."""
     project = project.resolve(strict=True)
-    if routing is not None and (model is not None or tier is not None):
-        raise ValueError("Pass either routing= or model=/tier= to start_host_spotcheck, not both")
+    if routing is not None and (model is not None or tier is not None or capabilities is not None):
+        raise ValueError("Pass either routing= or model=/tier=/capabilities= to start_host_spotcheck, not both")
     if tier is not None and tier not in MODEL_TIERS:
         raise ValueError(f"Model tier must be one of {MODEL_TIERS}: {tier!r}")
+    saved = load_project_routing(project)
     if routing is not None:
         selected_model = routing.spotcheck.model
         selected_tier = routing.spotcheck.tier
+        selected_capabilities = routing.spotcheck.capabilities
     elif model is not None:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("Spotcheck requires an explicit non-empty model name")
         selected_model = model.strip()
-        saved = load_project_routing(project)
         selected_tier = tier or (saved.spotcheck.tier if saved and saved.spotcheck.model == selected_model else "strong")
+        selected_capabilities = capabilities or (saved.spotcheck.capabilities if saved is not None else None)
     else:
-        saved = load_project_routing(project)
         if saved is None:
             raise ValueError("Spotcheck requires model= or a configured project ModelRouting")
         selected_model = saved.spotcheck.model
         selected_tier = tier or saved.spotcheck.tier
+        selected_capabilities = capabilities or saved.spotcheck.capabilities
     if get_host_request(project)["status"] in {"awaiting_host", "results_ready"}:
         raise ValueError("A host request is already pending; resume it before starting another")
     if not reviewer_a_id.strip() or not reviewer_b_id.strip() or reviewer_a_id.casefold() == reviewer_b_id.casefold():
@@ -289,12 +292,33 @@ def start_host_spotcheck(
     directory = create_spotcheck_round(
         project, document, seed, new_run=new_run, planned_rounds=planned_rounds,
     )
-    tasks = create_spotcheck_tasks(project, document, directory, reviewer_a_id, reviewer_b_id, model=selected_model)
-    for slot, task in tasks.items():
-        write_json(directory / "tasks" / f"{slot}.json", task)
+    try:
+        tasks_by_slot = create_spotcheck_task_batches(
+            project, document, directory, reviewer_a_id, reviewer_b_id,
+            model=selected_model, capabilities=selected_capabilities,
+        )
+    except BaseException:
+        import shutil
+        if directory.exists():
+            shutil.rmtree(directory)
+        raise
+    dispatched = []
+    for slot in REVIEWERS:
+        slot_tasks = tasks_by_slot[slot]
+        if len(slot_tasks) == 1:
+            write_json(directory / "tasks" / f"{slot}.json", slot_tasks[0])
+        else:
+            batch_names = []
+            for index, task in enumerate(slot_tasks, start=1):
+                name = f"{slot}-batch-{index:04d}.json"
+                batch_names.append(name)
+                write_json(directory / "tasks" / name, task)
+            write_json(directory / "tasks" / f"{slot}.manifest.json", {"slot": slot, "batches": batch_names})
+        for task in slot_tasks:
+            dispatched.append(_dispatch(task, selected_model, tier=selected_tier))
     request = {"status": "awaiting_host", "operation": "spotcheck",
                "directory": directory.relative_to(project).as_posix(),
-               "tasks": [_dispatch(tasks[slot], selected_model, tier=selected_tier) for slot in REVIEWERS]}
+               "tasks": dispatched}
     write_json(_request_path(project), request)
     return request
 
@@ -310,9 +334,14 @@ def finish_host_spotcheck(project: Path) -> dict:
     request = read_json(_request_path(project))
     _, _, document = _load_project(project)
     directory = project / request["directory"]
-    tasks = {item["task"]["reviewer_slot"]: item["task"] for item in request["tasks"]}
-    evidence = {slot: read_json(_response_path(project, tasks[slot]["task_id"])) for slot in REVIEWERS}
-    accept_spotcheck_evidence_pair(project, document, directory, tasks, evidence)
+    tasks_by_slot = {slot: [] for slot in REVIEWERS}
+    evidence_by_slot = {slot: [] for slot in REVIEWERS}
+    for item in request["tasks"]:
+        task = item["task"]
+        slot = task["reviewer_slot"]
+        tasks_by_slot[slot].append(task)
+        evidence_by_slot[slot].append(read_json(_response_path(project, task["task_id"])))
+    accept_spotcheck_evidence_batches(project, document, directory, tasks_by_slot, evidence_by_slot)
     result = finalize_spotcheck_round(project, document, directory)
     finished = {"status": "spotcheck_finished", "operation": "spotcheck", "tasks": [], "result": result}
     write_json(_request_path(project), finished)
@@ -372,16 +401,34 @@ def start_host_spotcheck_repair(
     else:
         raise ValueError("Spotcheck repair requires routing=, capabilities=, or a saved project ModelRouting")
 
+    session_path = round_dir / "repair-session.json"
+    existing_session = read_json(session_path) if session_path.is_file() else {}
     reported_ids = {
         unit_id
         for family in required["families"]
         for unit_id in family["reported_issue_unit_ids"]
     }
-    target_ids = reported_ids | set(unit_ids or [])
+    explicit_ids = set(unit_ids or [])
+    all_requested = reported_ids | set(existing_session.get("requested_unit_ids", [])) | explicit_ids
     known_translatable = {unit.id: unit for unit in document.units if unit.translatable}
-    unknown = target_ids - set(known_translatable)
+    unknown = all_requested - set(known_translatable)
     if unknown:
         raise ValueError(f"Unknown or non-translatable spotcheck repair unit_ids: {sorted(unknown)}")
+
+    completed_ids = set(existing_session.get("completed_unit_ids", [])) - explicit_ids
+    target_ids = all_requested - completed_ids
+    if not target_ids:
+        finished = {
+            "status": "spotcheck_repairs_applied",
+            "operation": "spotcheck_repair",
+            "directory": round_dir.relative_to(project).as_posix(),
+            "tasks": [],
+            "remaining_unit_ids": [],
+            "fixed_units": existing_session.get("fixed_units", {}),
+            "affected_chapters": [],
+        }
+        write_json(_request_path(project), finished)
+        return finished
 
     language = load_language_package(manifest["source_language"], manifest["target_language"])
     glossary = load_glossary(project / "glossary" / "terms.csv")
@@ -398,7 +445,7 @@ def start_host_spotcheck_repair(
     ]
     baseline_hashes = {
         unit_id: content_hash(known_translatable[unit_id].target_text or "")
-        for unit_id in sorted(target_ids)
+        for unit_id in sorted(all_requested)
     }
 
     dispatched = []
@@ -444,12 +491,13 @@ def start_host_spotcheck_repair(
         for overflow_batch, _ in chapter_batches[1:]:
             remaining_unit_ids.extend(unit.id for unit in overflow_batch)
 
-    session_path = round_dir / "repair-session.json"
-    existing_session = read_json(session_path) if session_path.is_file() else {}
     merged_baselines = {**baseline_hashes, **existing_session.get("baseline_hashes", {})}
     write_json(session_path, {
         "round_id": required["round_id"],
         "baseline_hashes": merged_baselines,
+        "requested_unit_ids": sorted(all_requested),
+        "completed_unit_ids": sorted(completed_ids),
+        "remaining_unit_ids": sorted(remaining_unit_ids),
         "task_ids": [*existing_session.get("task_ids", []), *(item["task"]["task_id"] for item in dispatched)],
         "fixed_units": existing_session.get("fixed_units", {}),
     })
@@ -458,7 +506,7 @@ def start_host_spotcheck_repair(
         "operation": "spotcheck_repair",
         "directory": round_dir.relative_to(project).as_posix(),
         "tasks": dispatched,
-        "remaining_unit_ids": remaining_unit_ids,
+        "remaining_unit_ids": sorted(remaining_unit_ids),
     }
     write_json(_request_path(project), request)
     return request
@@ -480,6 +528,7 @@ def finish_host_spotcheck_repair(project: Path) -> dict:
     baseline_hashes = session["baseline_hashes"]
 
     affected_chapters = set()
+    completed_ids = set(session.get("completed_unit_ids", []))
     document = None
     for item in request["tasks"]:
         task = item["task"]
@@ -487,6 +536,7 @@ def finish_host_spotcheck_repair(project: Path) -> dict:
         validate_translation_patch(project, patch)
         document = apply_translation_patch(project, patch)
         affected_chapters.add(task["chapter_id"])
+        completed_ids.update(task["required_unit_ids"])
 
     if document is None:
         _, _, document = _load_project(project)
@@ -499,14 +549,19 @@ def finish_host_spotcheck_repair(project: Path) -> dict:
                 "baseline_target_hash": baseline_hash,
                 "target_hash": current_hash,
             }
+    requested_ids = set(session.get("requested_unit_ids", baseline_hashes))
+    remaining_unit_ids = sorted(requested_ids - completed_ids)
+    session["completed_unit_ids"] = sorted(completed_ids)
+    session["remaining_unit_ids"] = remaining_unit_ids
     session["fixed_units"] = fixed_units
     write_json(session_path, session)
 
     finished = {
-        "status": "spotcheck_repairs_applied",
+        "status": "spotcheck_repairs_more_pending" if remaining_unit_ids else "spotcheck_repairs_applied",
         "operation": "spotcheck_repair",
         "directory": request["directory"],
         "tasks": [],
+        "remaining_unit_ids": remaining_unit_ids,
         "fixed_units": fixed_units,
         "affected_chapters": sorted(affected_chapters),
     }

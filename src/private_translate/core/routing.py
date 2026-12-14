@@ -175,14 +175,14 @@ class ModelRouting:
         standard: ProviderCapabilities | None = None,
         **overrides: ModelSlot | ProviderCapabilities,
     ) -> ModelRouting:
-        """Economy preset: fast for terminology, translation, and book consistency; standard/strong for chapter review; strong for repair & spotcheck."""
+        """Economy preset: fast for terminology, translation, and book consistency; strong for chapter review, repair, and spotcheck."""
+        del standard
         fast_slot = ModelSlot("fast", fast)
         strong_slot = ModelSlot("strong", strong)
-        review_slot = ModelSlot("standard", standard) if standard is not None else strong_slot
         base = {
             "terminology": fast_slot,
             "translation": fast_slot,
-            "chapter_review": review_slot,
+            "chapter_review": strong_slot,
             "book_consistency": fast_slot,
             "repair": strong_slot,
             "spotcheck": strong_slot,

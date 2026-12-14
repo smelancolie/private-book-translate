@@ -108,21 +108,6 @@ SCHEMAS = {
     },
 }
 
-_QUALITY_RULES = [
-    "fidelity to facts, claims, uncertainty, tone, narrative stance, emotional intensity, relationships, and argument structure",
-    "completeness: no invented additions, silent omissions, summaries, or explanations",
-    "natural Simplified Chinese with English syntax residue removed",
-    "resolve word sense and polysemy from sentence, paragraph, neighbor, chapter, glossary, and speaker context",
-    "consistent proper names, terminology, titles, notes, captions, tables, and paragraph boundaries",
-    "natural dialogue, narrative voice, register, rhythm, imagery, and narrative distance within source evidence",
-    "reconstruct Chinese syntax and information order without changing facts or logic",
-    "use Chinese typography while preserving citations, numbers, dates, links, code, and protected markers",
-    "for high-risk passages, privately compare candidate A/B/C and synthesize D; return only D in target_text",
-    "resolve polysemy from context and record unresolved future-check items only in patch worker_metadata, never in reader-facing text",
-    "preserve each locked proper-noun placeholder exactly; Python renders it using this task's occurrence contract",
-]
-
-
 class PatchConflict(ValueError):
     pass
 
@@ -338,7 +323,7 @@ def build_translation_task(
         "proper_noun_slice": [item for item in proper_noun_slice or [] if item["entity_id"] in entity_ids],
         "proper_noun_occurrences": occurrences,
         "style_rules": [language["language_rules"][key] for key in ("translation", "terminology", "proper_names", "style", "typography", "polysemy")],
-        "translation_quality_rules": list(dict.fromkeys([*_QUALITY_RULES, *load_defect_knowledge_rules(project)])),
+        "translation_quality_rules": list(dict.fromkeys([*language["translation_quality_rules"], *load_defect_knowledge_rules(project)])),
         "polysemy_watchlist": polysemy_watchlist or [],
         "output_contract": {
             "schema": "TranslationPatch", "schema_version": SCHEMA_VERSION,

@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 
 from lxml import etree, html
 
+from private_translate.core.batching import merge_split_units
 from private_translate.core.model import AssetReference, Document, Section, TranslationUnit, content_hash, content_hash_bytes, update_document_fingerprints
 
 
@@ -353,9 +354,10 @@ class MarkdownAdapter:
 
     def render(self, document: Document, output_path: Path, bilingual: bool = False) -> Path:
         ast = deepcopy(document.structure["pandoc"])
-        units = {tuple(unit.locator["path"]): unit for unit in document.units if unit.locator.get("kind") == "block"}
-        inline_attributes = {tuple(unit.locator["path"]): unit for unit in document.units if unit.locator.get("kind") == "inline-attribute"}
-        metadata_units = {unit.locator["key"]: unit for unit in document.units if unit.locator.get("kind") == "metadata"}
+        rendered_units = merge_split_units(document.units)
+        units = {tuple(unit.locator["path"]): unit for unit in rendered_units if unit.locator.get("kind") == "block"}
+        inline_attributes = {tuple(unit.locator["path"]): unit for unit in rendered_units if unit.locator.get("kind") == "inline-attribute"}
+        metadata_units = {unit.locator["key"]: unit for unit in rendered_units if unit.locator.get("kind") == "metadata"}
 
         for key, unit in metadata_units.items():
             if unit.target_text is None:
@@ -401,7 +403,7 @@ class MarkdownAdapter:
                         return [deepcopy(value), translated]
                     return translated
                 if value.get("t") == "RawBlock" and value["c"][0].lower() == "html":
-                    html_units = [(unit, unit.target_text) for unit in document.units if unit.locator.get("kind") == "html" and tuple(unit.locator["path"]) == path and unit.target_text is not None]
+                    html_units = [(unit, unit.target_text) for unit in rendered_units if unit.locator.get("kind") == "html" and tuple(unit.locator["path"]) == path and unit.target_text is not None]
                     if html_units:
                         wrapper, _ = _walk_html(value["c"][1])
                         value = deepcopy(value)

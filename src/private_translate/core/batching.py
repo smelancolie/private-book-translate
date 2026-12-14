@@ -128,6 +128,78 @@ def split_oversized_units(document: Document, max_tokens: int) -> None:
     document.units = units
 
 
+def _join_split_targets(parts: list[str]) -> str:
+    merged = ""
+    for part in parts:
+        if not part:
+            continue
+        if (
+            merged
+            and part[0].isascii()
+            and part[0].isalnum()
+            and ((merged[-1].isascii() and merged[-1].isalnum()) or merged[-1] in ".!?;:,")
+        ):
+            merged += " " + part
+        else:
+            merged += part
+    return merged
+
+
+def merge_split_units(units: list[TranslationUnit]) -> list[TranslationUnit]:
+    """Recombine fragments created by split_oversized_units before format rendering."""
+    groups: dict[tuple[str, str], list[TranslationUnit]] = {}
+    order: list[tuple[str, tuple[str, str] | TranslationUnit]] = []
+    for unit in units:
+        if "_split_index" not in unit.metadata and "_split_count" not in unit.metadata:
+            order.append(("single", unit))
+            continue
+        key = (
+            unit.source_parent_id,
+            json.dumps(unit.locator, sort_keys=True, ensure_ascii=False),
+        )
+        if key not in groups:
+            groups[key] = []
+            order.append(("group", key))
+        groups[key].append(unit)
+
+    merged_units: list[TranslationUnit] = []
+    for kind, item in order:
+        if kind == "single":
+            merged_units.append(item)
+            continue
+        fragments = sorted(groups[item], key=lambda u: u.metadata.get("_split_index", -1))
+        expected = fragments[0].metadata.get("_split_count")
+        indices = [fragment.metadata.get("_split_index") for fragment in fragments]
+        if (
+            not isinstance(expected, int)
+            or expected < 2
+            or len(fragments) != expected
+            or indices != list(range(expected))
+            or any(fragment.metadata.get("_split_count") != expected for fragment in fragments)
+        ):
+            raise ValueError(f"Incomplete or corrupted split fragments for parent unit {fragments[0].source_parent_id}")
+        targets = [fragment.target_text for fragment in fragments]
+        if all(target is None for target in targets):
+            merged_target = None
+        elif any(target is None for target in targets):
+            raise ValueError(f"Partially translated split unit cannot be rendered: {fragments[0].source_parent_id}")
+        else:
+            merged_target = _join_split_targets(targets)
+        merged_source = "".join(fragment.source_text for fragment in fragments)
+        merged_meta = {
+            k: v for k, v in fragments[0].metadata.items()
+            if k not in {"_split_index", "_split_count"}
+        }
+        merged_units.append(replace(
+            fragments[0],
+            source_text=merged_source,
+            source_hash=content_hash(merged_source),
+            target_text=merged_target,
+            metadata=merged_meta,
+        ))
+    return merged_units
+
+
 def maximum_unit_tokens(capabilities: ProviderCapabilities, language: dict[str, object]) -> int:
     budgets = provider_budgets(capabilities, language)
     return max(1, min(

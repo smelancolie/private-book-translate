@@ -19,5 +19,9 @@ def load_language_package(source_language: str, target_language: str) -> dict:
             config["translation_prompt"] = "\n\n".join(rules[name] for name in rule_names if name != "review")
             config["review_rubric"] = "\n\n".join(rules[name] for name in rule_names if name != "translation")
             config["consistency_rubric"] = "\n\n".join(rules[name] for name in ("terminology", "proper_names", "style", "typography"))
+            proposal_prompt = str(config.get("terminology_proposal_prompt", "")).strip()
+            config["terminology_proposal_rubric"] = (
+                f"{proposal_prompt}\n\n{rules['terminology']}" if proposal_prompt else rules["terminology"]
+            )
             return config
     raise ValueError(f"No language package for {source_language} → {target_language}")

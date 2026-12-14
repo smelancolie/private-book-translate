@@ -6,5 +6,36 @@
     "max_output_tokens": 16000,
     "translation_batch_target_tokens": 12000,
     "review_batch_target_tokens": 16000
-  }
+  },
+  "terminology_discovery": {
+    "names_pattern": "\\b(?!(?i:a|an|but|chapter|follow|he|how|i|it|next|she|the|this|that|then|they|we|when|where|who|you)\\b)[A-Z][a-z]+(?:[-'][A-Za-z]+)?(?:\\s+(?:(?:of|the|and|for|in|to|by)\\s+)?[A-Z][a-z]+(?:[-'][A-Za-z]+)?){0,2}\\b",
+    "specialist_pattern": "\\b(?:[A-Z]{2,}(?:-[A-Z]{2,})*|[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]+)\\b",
+    "words_pattern": "[A-Za-z][A-Za-z'-]*",
+    "stopwords": [
+      "a", "an", "and", "as", "at", "but", "by", "chapter", "figure", "for",
+      "he", "here", "i", "if", "in", "introduction", "it", "next", "of", "on",
+      "or", "part", "preface", "section", "she", "table", "that", "the", "then",
+      "there", "this", "to", "volume", "we", "when", "where", "which", "who",
+      "why", "you"
+    ],
+    "connectors": ["of", "the", "and", "for", "in", "to", "by"],
+    "term_endings": [
+      "ance", "ence", "ics", "ing", "ism", "ity", "ization", "ment", "ology",
+      "sion", "tion"
+    ]
+  },
+  "terminology_proposal_prompt": "Propose one consistent, concise Simplified Chinese glossary translation for every supplied English term. Use the local occurrence context, preserve proper names where appropriate, and return the exact source key. These are unapproved proposals for human review; do not imply approval.",
+  "translation_quality_rules": [
+    "fidelity to facts, claims, uncertainty, tone, narrative stance, emotional intensity, relationships, and argument structure",
+    "completeness: no invented additions, silent omissions, summaries, or explanations",
+    "natural Simplified Chinese with English syntax residue removed",
+    "resolve word sense and polysemy from sentence, paragraph, neighbor, chapter, glossary, and speaker context",
+    "consistent proper names, terminology, titles, notes, captions, tables, and paragraph boundaries",
+    "natural dialogue, narrative voice, register, rhythm, imagery, and narrative distance within source evidence",
+    "reconstruct Chinese syntax and information order without changing facts or logic",
+    "use Chinese typography while preserving citations, numbers, dates, links, code, and protected markers",
+    "for high-risk passages, privately compare candidate A/B/C and synthesize D; return only D in target_text",
+    "resolve polysemy from context and record unresolved future-check items only in patch worker_metadata, never in reader-facing text",
+    "preserve each locked proper-noun placeholder exactly; Python renders it using this task's occurrence contract"
+  ]
 }
