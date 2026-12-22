@@ -1,6 +1,17 @@
 {
   "source_language": "en",
   "target_language": "zh-Hans",
+  "refinement_checks": [
+    ["\\b(?:nomenclature|pun|wordplay|play on words|literal meaning|names? of|named after)\\b", "核查命名、双关和字面义与论证的关系，核对正文与注释译名。"],
+    ["\\b(?:le mourir|la mort|in distinction from|as opposed to|the intelligible|the sensible)\\b", "核对概念对举和同位关系，保留原有限定。"]
+  ],
+  "passage_checks": [
+    ["\\b(?:but rather|instead of|not even|no longer|not so much)\\b", "核对转折与否定范围，区分替代、递进和让步。"],
+    ["\\b(?:detached from|apart from|insofar as|in so far as)\\b", "核对限定关系，勿擅增时间先后或因果。"],
+    ["\\bdeath\\b(?=[\\s\\S]*\\bdying\\b)|\\bdying\\b(?=[\\s\\S]*\\bdeath\\b)", "辨清死亡、死去的过程与濒死状态。"],
+    ["(?:\\b(?:le|la|les|une|des|dans|mon|nous|vous)\\s+\\w+|[çœàèêùî])", "核对外语引文、作品名、双关和释词，结合上下文检查指代及重复。"]
+  ],
+  "repair_rules": "Edit the supplied current translation against the source. Address every finding together and retain correct wording. For a recurring issue resolve the underlying sense from the passage rather than reverting between variants. Preserve the argument, negation, modality, quotation boundaries, attribution, notes, terminology and protected tokens. Verify the complete revised passage in context before returning it.",
   "provider_limits": {
     "max_input_tokens": 100000,
     "max_output_tokens": 16000,
@@ -12,17 +23,49 @@
     "specialist_pattern": "\\b(?:[A-Z]{2,}(?:-[A-Z]{2,})*|[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]+)\\b",
     "words_pattern": "[A-Za-z][A-Za-z'-]*",
     "stopwords": [
-      "a", "an", "and", "as", "at", "but", "by", "chapter", "figure", "for",
-      "he", "here", "i", "if", "in", "introduction", "it", "next", "of", "on",
-      "or", "part", "preface", "section", "she", "table", "that", "the", "then",
-      "there", "this", "to", "volume", "we", "when", "where", "which", "who",
-      "why", "you"
+      "a", "all", "also", "although", "an", "and", "another", "any", "as", "at",
+      "because", "both", "but", "by", "chapter", "each", "even", "every", "figure",
+      "for", "he", "hence", "here", "however", "i", "if", "in", "indeed", "instead",
+      "introduction", "it", "just", "many", "meanwhile", "more", "moreover", "most",
+      "much", "nevertheless", "next", "no", "nonetheless", "not", "now", "of", "on",
+      "only", "or", "other", "otherwise", "part", "perhaps", "preface", "rather",
+      "section", "she", "since", "some", "still", "such", "table", "that", "the",
+      "then", "there", "therefore", "this", "though", "thus", "to", "volume", "we",
+      "when", "where", "whereas", "whether", "which", "while", "who", "why", "yet",
+      "you"
+    ],
+    "edge_stopwords": [
+      "a", "about", "above", "according", "across", "after", "against", "all",
+      "along", "already", "also", "although", "am", "among", "an", "and", "another",
+      "any", "are", "around", "as", "at", "be", "because", "been", "before",
+      "behind", "being", "below", "beneath", "beside", "between", "beyond", "both",
+      "but", "by", "can", "chapter", "concerning", "could", "d", "did", "do",
+      "does", "during", "each", "either", "even", "every", "except", "figure",
+      "first", "for", "from", "had", "has", "have", "he", "hence", "her", "here",
+      "hers", "him", "his", "how", "however", "i", "if", "in", "indeed", "inside",
+      "instead", "into", "introduction", "is", "it", "its", "just", "ll", "m",
+      "many", "may", "me", "meanwhile", "might", "mine", "more", "moreover", "most",
+      "much", "must", "my", "near", "neither", "nevertheless", "next", "no",
+      "nonetheless", "nor", "not", "now", "of", "off", "on", "one", "only", "onto",
+      "or", "other", "otherwise", "our", "ours", "out", "outside", "over", "own",
+      "part", "past", "perhaps", "preface", "rather", "re", "regarding", "s",
+      "same", "second", "section", "shall", "she", "should", "since", "so", "some",
+      "still", "such", "t", "table", "than", "that", "the", "their", "theirs",
+      "them", "then", "there", "therefore", "these", "they", "third", "this",
+      "those", "though", "three", "through", "throughout", "thus", "to", "toward",
+      "towards", "two", "under", "until", "up", "upon", "us", "ve", "very", "via",
+      "volume", "was", "we", "were", "what", "when", "where", "whereas", "whether",
+      "which", "while", "who", "whom", "whose", "why", "will", "with", "within",
+      "without", "would", "yet", "you", "your", "yours"
     ],
     "connectors": ["of", "the", "and", "for", "in", "to", "by"],
     "term_endings": [
       "ance", "ence", "ics", "ing", "ism", "ity", "ization", "ment", "ology",
       "sion", "tion"
-    ]
+    ],
+    "long_book_unit_threshold": 200,
+    "long_book_ngram_min_units": 3,
+    "long_book_ngram_min_occurrences": 5
   },
   "terminology_proposal_prompt": "Propose one consistent, concise Simplified Chinese glossary translation for every supplied English term. Use the local occurrence context, preserve proper names where appropriate, and return the exact source key. These are unapproved proposals for human review; do not imply approval.",
   "translation_quality_rules": [

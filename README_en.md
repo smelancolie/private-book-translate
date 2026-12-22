@@ -1,5 +1,7 @@
 # Private Long-Form Translation
 
+For optional single-window routing, worker reservations and concurrent chapter handoffs, see the [host guide in Chinese](docs/single-window.md). Existing projects retain their saved routing.
+
 [简体中文](README.md) | **English**
 
 A translation project for EPUB and Markdown that prioritizes local files. The primary execution path is **Codex / host integration → Python core**, and the initial language pair is English → Simplified Chinese (`en` → `zh-Hans`). Source files, translation state, glossaries, QA records, and outputs are stored in separate `projects/<id>/` workspaces. Each project includes its own Git ignore rules; initialization inside a Git repository also verifies that private state is actually ignored.

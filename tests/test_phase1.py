@@ -197,18 +197,18 @@ class PhaseOneTests(unittest.TestCase):
         provider = ProposalProvider()
         run_project(project, provider=provider)
 
-        with (project / "glossary" / "candidates.csv").open(encoding="utf-8", newline="") as stream:
+        with (project / "glossary" / "candidates.csv").open(encoding="utf-8-sig", newline="") as stream:
             candidates = list(csv.DictReader(stream))
         candidate = next(row for row in candidates if row["source"] == "North Star")
         self.assertEqual(candidate["preferred_translation"], "北极星")
         self.assertEqual(candidate["status"], "proposed")
         self.assertEqual(candidate["occurrence_count"], "3")
         self.assertEqual(provider.translation_calls[0][0], ["terminology_candidate"])
-        with (project / "glossary" / "terms.csv").open(encoding="utf-8", newline="") as stream:
+        with (project / "glossary" / "terms.csv").open(encoding="utf-8-sig", newline="") as stream:
             self.assertEqual(list(csv.DictReader(stream)), [])
 
         candidate["status"] = "approved"
-        with (project / "glossary" / "candidates.csv").open("w", encoding="utf-8", newline="") as stream:
+        with (project / "glossary" / "candidates.csv").open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=candidates[0].keys())
             writer.writeheader()
             writer.writerows(candidates)
@@ -216,7 +216,7 @@ class PhaseOneTests(unittest.TestCase):
         source_copy.write_text(source_copy.read_text(encoding="utf-8") + "\nA new North Star reference.\n", encoding="utf-8")
         run_project(project, provider=provider)
 
-        with (project / "glossary" / "terms.csv").open(encoding="utf-8", newline="") as stream:
+        with (project / "glossary" / "terms.csv").open(encoding="utf-8-sig", newline="") as stream:
             approved = list(csv.DictReader(stream))
         self.assertEqual([(row["source"], row["preferred_translation"], row["status"]) for row in approved], [("North Star", "北极星", "approved")])
         self.assertTrue(any(

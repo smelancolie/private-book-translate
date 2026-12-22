@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
 from pathlib import Path
 
 from .providers import ProviderCapabilities
@@ -105,6 +106,94 @@ def _apply_overrides(base: dict[str, ModelSlot], overrides: dict[str, ModelSlot 
 
 
 @dataclass(frozen=True)
+class BookProfile:
+    platform: str
+    translators: int = 2
+    reviewers: int = 1
+    consistency_reviewers: int = 1
+    polysemous: tuple[str, ...] = ()
+    difficult: tuple[str, ...] = ()
+    balance_sections: bool = False
+    reuse_clean_terms: bool = False
+    compact_handoff: bool = False
+    continuous_handoff: bool = False
+    efficient_refinement: bool = False
+
+    def __post_init__(self):
+        if any(type(x) is not bool for x in (self.balance_sections, self.reuse_clean_terms,
+                                             self.compact_handoff, self.continuous_handoff, self.efficient_refinement)):
+            raise ValueError("Expected boolean book optimizations")
+        if self.efficient_refinement and not self.continuous_handoff:
+            raise ValueError("Efficient refinement requires continuous_handoff")
+        if self.continuous_handoff and not self.compact_handoff:
+            raise ValueError("Continuous handoff requires compact_handoff")
+        if self.platform not in {"codex", "antigravity"}:
+            raise ValueError("Unknown book platform")
+        if any(type(n) is not int or n < 1 for n in (self.translators, self.reviewers, self.consistency_reviewers)):
+            raise ValueError("Expected positive worker counts")
+        for field in ("polysemous", "difficult"):
+            values = getattr(self, field)
+            if not isinstance(values, (tuple, list)):
+                raise ValueError("Expected a sequence of term names")
+            object.__setattr__(self, field, tuple(sorted({_require_model_name(s, field).casefold() for s in values})))
+
+    def to_dict(self):
+        return dict(platform=self.platform, translators=self.translators, reviewers=self.reviewers,
+                    consistency_reviewers=self.consistency_reviewers,
+                    polysemous=list(self.polysemous), difficult=list(self.difficult),
+                    **({"balance_sections": True} if self.balance_sections else {}),
+                    **({"compact_handoff": True} if self.compact_handoff else {}),
+                    **({"continuous_handoff": True} if self.continuous_handoff else {}),
+                    **({"efficient_refinement": True} if self.efficient_refinement else {}),
+                    **({"reuse_clean_terms": True} if self.reuse_clean_terms else {}))
+
+    def term_class(self, source, category):
+        if source.casefold() in self.difficult or category == "difficult_concept":
+            return "difficult"
+        if source.casefold() in self.polysemous or category == "polysemy":
+            return "polysemy"
+        if category in {"proper_name", "bibliography", "index", "abbreviation", "simple"}:
+            return "simple"
+        return "ordinary"
+
+    def assignments(self, document):
+        # Stable across target revisions and independent of the order results arrive.
+        if self.balance_sections:
+            weights = {s.section_id: 0 for s in document.sections}
+            for unit in document.units:
+                if unit.translatable:
+                    weights[unit.section_id] += len(unit.source_text.encode("utf-8")) + 80
+            loads = [[0] * n for n in (self.translators, self.reviewers)]
+            assignments = {}
+            for chapter in sorted(weights, key=weights.get, reverse=True):
+                owner, reviewer = (lane.index(min(lane)) for lane in loads)
+                loads[0][owner] += weights[chapter]
+                loads[1][reviewer] += weights[chapter]
+                assignments[chapter] = (f"agent:translation-owner:{owner}", reviewer)
+            return assignments
+        return {s.section_id: (f"agent:translation-owner:{i % self.translators}",
+                               i % self.reviewers) for i, s in enumerate(document.sections)}
+
+    def task_class(self, task):
+        if task["task_type"] == "terminology":
+            categories = (self.term_class(c["source"], c["category"])
+                          for c in task["context_capsule"]["candidates"])
+            return max(categories, key=("simple", "ordinary", "polysemy", "difficult").index)
+        if task["task_type"] == "book_consistency":
+            context = json.loads(task["context_capsule"]["batch"]["section_context"])
+            if self.term_class(context["candidate_term"], context.get("category")) == "difficult":
+                return "difficult"
+            return "consistency"
+        return "main"
+
+    def effort(self, task):
+        codex = self.platform == "codex"
+        return {"simple": "low", "ordinary": "high", "polysemy": "max" if codex else "xhigh",
+                "consistency": "max" if codex else "high", "main": "medium" if codex else "high",
+                "difficult": "medium" if codex else "high"}[self.task_class(task)]
+
+
+@dataclass(frozen=True)
 class ModelRouting:
     """Per-task concrete model + tier + token-budget routing table."""
 
@@ -115,6 +204,15 @@ class ModelRouting:
     repair: ModelSlot
     spotcheck: ModelSlot
     preset: str = "custom"
+    profile: BookProfile | None = None
+
+    @classmethod
+    def single_window(cls, profile: BookProfile, *, fast: ProviderCapabilities,
+                      strong: ProviderCapabilities) -> ModelRouting:
+        """Bind explicit model names and budgets supplied by the selected host."""
+        if not isinstance(profile, BookProfile) or fast.provider_name != strong.provider_name:
+            raise ValueError("Both model budgets must belong to one host")
+        return replace(cls.balanced(fast=fast, strong=strong), profile=profile, preset="single_window")
 
     def slot_for(self, slot_name: str) -> ModelSlot:
         if slot_name not in TASK_SLOTS:
@@ -123,6 +221,8 @@ class ModelRouting:
 
     def slot_for_task(self, task: dict) -> ModelSlot:
         task_type = task.get("task_type")
+        if self.profile and self.profile.task_class(task) == "difficult":
+            return self.chapter_review
         if task_type == "terminology":
             return self.terminology
         if task_type == "book_consistency":
@@ -133,7 +233,7 @@ class ModelRouting:
             return self.spotcheck
         if task_type == "translation":
             batch = (task.get("context_capsule") or {}).get("batch") or {}
-            if batch.get("review_issues") or batch.get("consistency_issues"):
+            if batch.get("review_issues") or batch.get("consistency_issues") or "spotcheck_findings" in batch:
                 return self.repair
             return self.translation
         raise ValueError(f"Unknown task_type for model routing: {task_type!r}")
@@ -263,6 +363,7 @@ class ModelRouting:
         return {
             "schema_version": ROUTING_SCHEMA_VERSION,
             "preset": self.preset,
+            **({"profile": self.profile.to_dict()} if self.profile else {}),
             "slots": {slot_name: self.slot_for(slot_name).to_dict() for slot_name in TASK_SLOTS},
         }
 
@@ -276,6 +377,7 @@ class ModelRouting:
         return cls(
             **{slot_name: ModelSlot.from_dict(slots_data[slot_name]) for slot_name in TASK_SLOTS},
             preset=str(data.get("preset") or "custom"),
+            profile=BookProfile(**data["profile"]) if "profile" in data else None,
         )
 
 

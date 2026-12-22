@@ -22,6 +22,8 @@ python -m pip install -e .
 
 ### 宿主集成与分层模型路由（Host integration）
 
+需要按单个订阅窗口控制长书翻译时，请参阅[单窗运行说明](docs/single-window.md)。该模式显式选择模型和思考档位，支持跨章交接和本地额度记录，既有项目继续使用原路由。
+
 宿主通过 `private_translate.host` 直接驱动 core。Python 在需要 Agent 时返回待执行任务，不等待模型或宿主回调；宿主执行任务并提交 JSON 后，再次调用 core 继续。正常 core 异常直接抛出，由宿主呈现错误。
 
 仓库支持按任务复杂度与工作量进行 **6 槽位分层模型路由（`ModelRouting`）**，不再写死任何默认模型名：

@@ -223,7 +223,7 @@ class HostConsistencyTests(unittest.TestCase):
         project, _ = self._project("Birds flew over water.")
         task_types = []
         with (
-            patch.dict(os.environ) as environment,
+            patch("os.environ", os.environ.copy()) as environment,
             patch("private_translate.core.pipeline.OpenAICompatibleProvider",
                   side_effect=AssertionError("HTTP provider constructor called")),
             patch("private_translate.core.providers.urlopen",

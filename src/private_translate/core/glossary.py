@@ -11,7 +11,7 @@ import uuid
 
 from .batching import provider_budgets, task_input_tokens, translation_batches
 from .language import load_language_package
-from .model import Document, TranslationUnit
+from .model import Document, TranslationUnit, content_hash
 from .providers import ProviderCapabilities
 from .state import read_json, write_json
 
@@ -31,7 +31,7 @@ def _write_rows(path: Path, rows: list[dict[str, str]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=FIELDS)
             writer.writeheader()
             writer.writerows({field: row.get(field, "") for field in FIELDS} for row in rows)
@@ -61,20 +61,30 @@ def discover_candidates(document: Document, language: dict | None = None) -> lis
     specialist_re = re.compile(discovery["specialist_pattern"])
     words_re = re.compile(discovery["words_pattern"])
     stopwords = {word.casefold() for word in discovery["stopwords"]}
+    edge_stopwords = {word.casefold() for word in discovery.get("edge_stopwords", discovery["stopwords"])}
     connectors = {word.casefold() for word in discovery["connectors"]}
     term_endings = tuple(discovery["term_endings"])
+    long_book_unit_threshold = int(discovery.get("long_book_unit_threshold", 200))
+    long_book_ngram_min_units = int(discovery.get("long_book_ngram_min_units", 3))
+    long_book_ngram_min_occurrences = int(discovery.get("long_book_ngram_min_occurrences", 5))
     found: dict[str, dict] = {}
+    translatable_units = sum(1 for unit in document.units if unit.translatable)
+    long_book = translatable_units >= long_book_unit_threshold
 
-    def record(source: str, category: str, unit: TranslationUnit, text: str, start: int, count: int = 1) -> None:
+    def record(
+        source: str, category: str, unit: TranslationUnit, text: str, start: int,
+        count: int = 1, *, origin: str = "ngram",
+    ) -> None:
         source = " ".join(source.split())
         key = source.casefold()
         row = found.setdefault(key, {
             "source": source, "category": category, "occurrence_count": 0,
             "unit_ids": set(), "section_ids": set(), "source_occurrences": [],
-            "source_occurrences_by_unit": {}, "notes": "",
+            "source_occurrences_by_unit": {}, "notes": "", "origins": set(),
         })
         if category == "specialist_term" or (category == "book_concept" and row["category"] == "proper_name"):
             row["category"] = category
+        row["origins"].add(origin)
         row["occurrence_count"] += count
         row["unit_ids"].add(unit.id)
         row["section_ids"].add(unit.section_id)
@@ -103,30 +113,47 @@ def discover_candidates(document: Document, language: dict | None = None) -> lis
                 if not prefix or prefix[-1] in ".!?。！？\n":
                     continue
             category = "book_concept" if any(word.casefold() in connectors for word in words) else "proper_name"
-            record(source, category, unit, text, match.start())
+            record(source, category, unit, text, match.start(), origin=category)
         for match in specialist_re.finditer(text):
-            record(match.group(0), "specialist_term", unit, text, match.start())
+            record(match.group(0), "specialist_term", unit, text, match.start(), origin="pattern")
         words = list(words_re.finditer(text))
         for size in (2, 3):
             for index in range(len(words) - size + 1):
                 group = words[index:index + size]
-                source = " ".join(word.group(0) for word in group)
-                if not any(group_word.group(0).casefold().endswith(term_endings) for group_word in group):
+                tokens = [word.group(0) for word in group]
+                if any(len(token) == 1 for token in tokens):
                     continue
-                if sum(group_word.group(0).casefold() not in stopwords for group_word in group) < 2:
+                if tokens[0].casefold() in edge_stopwords or tokens[-1].casefold() in edge_stopwords:
                     continue
-                record(source, "specialist_term", unit, text, group[0].start())
+                if not any(token.casefold().endswith(term_endings) for token in tokens):
+                    continue
+                if sum(token.casefold() not in edge_stopwords for token in tokens) < 2:
+                    continue
+                record(" ".join(tokens), "specialist_term", unit, text, group[0].start(), origin="ngram")
 
     candidates = []
     for row in found.values():
         words = row["source"].split()
         units = len(row["unit_ids"])
-        if row["category"] == "proper_name":
-            eligible = (len(words) > 1 and (units >= 2 or row["occurrence_count"] >= 3)) or (len(words) == 1 and units >= 2 and row["occurrence_count"] >= 3)
-        elif row["category"] == "book_concept":
-            eligible = units >= 2 or row["occurrence_count"] >= 3
-        else:
-            eligible = units >= 2 and row["occurrence_count"] >= 2
+        origins = row["origins"]
+        eligible = False
+        if "proper_name" in origins:
+            eligible = eligible or (
+                (len(words) > 1 and (units >= 2 or row["occurrence_count"] >= 3))
+                or (len(words) == 1 and units >= 2 and row["occurrence_count"] >= 3)
+            )
+        if "book_concept" in origins:
+            eligible = eligible or (units >= 2 or row["occurrence_count"] >= 3)
+        if "pattern" in origins:
+            eligible = eligible or (units >= 2 and row["occurrence_count"] >= 2)
+        if "ngram" in origins:
+            if long_book:
+                eligible = eligible or (
+                    units >= long_book_ngram_min_units
+                    and row["occurrence_count"] >= long_book_ngram_min_occurrences
+                )
+            else:
+                eligible = eligible or (units >= 2 and row["occurrence_count"] >= 2)
         if not eligible:
             continue
         occurrences = sorted(row["source_occurrences"], key=lambda item: (item["section_id"], item["unit_id"]))
@@ -178,6 +205,39 @@ def _candidate_rows_by_source(path: Path) -> dict[str, dict[str, str]]:
             raise ValueError(f"Duplicate terminology candidate {source!r}")
         result[key] = {field: row.get(field, "") for field in FIELDS}
     return result
+
+
+def seed_decisions(project: Path, previous: Path) -> dict:
+    """Import explicit human decisions before discovery, never suggestions or old locators."""
+    project, previous = project.resolve(strict=True), previous.resolve(strict=True)
+    if project == previous or (project / "work/document.json").exists() or (
+            project / "work/host/request.json").exists() or any(
+            _read_rows(project / "glossary" / name) for name in ("terms.csv", "candidates.csv")):
+        raise ValueError("Expected a fresh project with an empty glossary")
+    current, old = (read_json(p / "project.json") for p in (project, previous))
+    if any(current[k] != old[k] for k in ("format", "source_language", "target_language")) or (
+            (project / current["source_file"]).read_bytes() != (previous / old["source_file"]).read_bytes()):
+        raise ValueError("Terminology decisions require identical source files and languages")
+    decisions = _candidate_rows_by_source(previous / "glossary/candidates.csv")
+    for row in _read_rows(previous / "glossary/terms.csv"):
+        if row.get("status") != "approved":
+            continue
+        key = row["source"].casefold()
+        other = decisions.get(key)
+        if other and (other["status"] == "rejected" or any(
+                other[k] and row[k] and row[k] != other[k] for k in
+                ("source", "category", "preferred_translation", "forbidden_translations"))):
+            raise ValueError("Conflicting prior terminology decisions")
+        decisions[key] = {k: row[k] or (other or {}).get(k, "") for k in FIELDS}
+    rows = []
+    for row in decisions.values():
+        if row["status"] not in {"approved", "rejected"}:
+            continue
+        if not row["source"] or (row["status"] == "approved" and not row["preferred_translation"]):
+            raise ValueError("Incomplete prior terminology decision")
+        rows.append(dict(row, first_occurrence="", occurrence_count=""))
+    _write_rows(project / "glossary/candidates.csv", rows)
+    return {status: sum(r["status"] == status for r in rows) for status in ("approved", "rejected")}
 
 
 def _terminology_task_path(project: Path, task_id: str) -> Path:
@@ -237,7 +297,7 @@ def _terminology_task(
             "candidates": [
                 {
                     "source": snapshot["source"],
-                    "category": snapshot["discovery"]["category"],
+                    "category": snapshot["candidate_row"]["category"] or snapshot["discovery"]["category"],
                     "first_occurrence": snapshot["discovery"]["first_occurrence"],
                     "occurrence_count": snapshot["discovery"]["occurrence_count"],
                     "notes": snapshot["candidate_row"]["notes"],
@@ -376,16 +436,20 @@ def validate_terminology_result(
     return proposals
 
 
-def _pending_terminology_task(project: Path, pending_keys: set[str]) -> dict | None:
+def _pending_terminology_tasks(project: Path, pending_keys: set[str]):
+    if not pending_keys:
+        return
     task_dir = project / "work" / "tasks" / "terminology"
-    if not task_dir.exists():
-        return None
+    covered = set()
     for path in sorted(task_dir.glob("*.json")):
         task = _validate_terminology_task_shape(read_json(path))
-        if any(source.casefold() in pending_keys for source in task["source_keys"]):
+        keys = {source.casefold() for source in task["source_keys"]}
+        if keys & pending_keys:
+            if keys & covered:
+                raise ValueError("Overlapping pending terminology tasks")
             validate_terminology_task_current(project, task)
-            return task
-    return None
+            covered.update(keys)
+            yield task
 
 
 def _fit_terminology_batches(
@@ -393,7 +457,9 @@ def _fit_terminology_batches(
     context: str, document: Document, project: Path,
     candidates_by_source: dict[str, dict], rows_by_source: dict[str, dict[str, str]],
 ) -> list[tuple[list[TranslationUnit], str, list[dict[str, str]]]]:
-    budget = provider_budgets(capabilities, language)["translation_batch_target_tokens"]
+    limits = provider_budgets(capabilities, language)
+    budget = limits["translation_batch_target_tokens"]
+    compact = language.get("book_profile") and language["book_profile"].compact_handoff
 
     def fit(group: list[TranslationUnit]) -> list[tuple[list[TranslationUnit], str, list[dict[str, str]]]]:
         packed = translation_batches(group, capabilities, language, context, [])
@@ -411,7 +477,8 @@ def _fit_terminology_batches(
                 project, document, language, source_keys, snapshots, batch_context,
                 len(units) - 1, len(units),
             )
-            if task_input_tokens(draft) <= budget:
+            output = 120 + sum(80 + len(key.encode("utf-8")) for key in source_keys)
+            if task_input_tokens(draft) <= budget and (not compact or output <= limits["max_output_tokens"]):
                 fitted.append((batch, batch_context, batch_glossary))
             elif len(batch) > 1:
                 middle = len(batch) // 2
@@ -419,11 +486,29 @@ def _fit_terminology_batches(
                 fitted.extend(fit(batch[middle:]))
             else:
                 raise ValueError(
-                    f"Terminology task for {batch[0].source_text!r} exceeds the configured input budget"
+                    f"Terminology task for {batch[0].source_text!r} exceeds the configured "
+                    + ("input budget" if task_input_tokens(draft) > budget else "output budget")
                 )
         return fitted
 
     return fit(units)
+
+
+def _indexed_candidates(project, document, language):
+    # Include the actual source and order, even after manual edits or reconciliation.
+    key = content_hash(json.dumps([1, language["terminology_discovery"],
+                                  [(u.id, u.section_id, u.source_text) for u in document.units if u.translatable]],
+                                 ensure_ascii=False, sort_keys=True))
+    path = project / "glossary/occurrences.json"
+    if path.exists():
+        cached = read_json(path)
+        if cached.get("discovery_key") == key and cached.get("checksum") == content_hash(
+                json.dumps(cached.get("terms"), ensure_ascii=False)):
+            return cached["terms"]
+    discovered = discover_candidates(document, language=language)
+    write_json(path, {"discovery_key": key, "terms": discovered,
+                      "checksum": content_hash(json.dumps(discovered, ensure_ascii=False))})
+    return discovered
 
 
 def prepare_terminology(
@@ -438,10 +523,10 @@ def prepare_terminology(
     glossary_dir = project / "glossary"
     candidate_path = glossary_dir / "candidates.csv"
     terms_path = glossary_dir / "terms.csv"
-    discovered = discover_candidates(document, language=language)
-    write_json(glossary_dir / "occurrences.json", {"terms": discovered})
+    discovered = _indexed_candidates(project, document, language)
 
     by_source = _candidate_rows_by_source(candidate_path)
+    original_rows = [dict(row) for row in by_source.values()]
 
     for candidate in discovered:
         key = candidate["source"].casefold()
@@ -458,7 +543,8 @@ def prepare_terminology(
         row["notes"] = row["notes"] or candidate["notes"]
 
     rows = sorted(by_source.values(), key=lambda row: row["source"].casefold())
-    _write_rows(candidate_path, rows)
+    if not candidate_path.exists() or rows != original_rows:
+        _write_rows(candidate_path, rows)
     pending = [row for row in rows if row["status"] == "proposed" and not row["preferred_translation"]]
     units = [TranslationUnit.create(
         section_id="terminology", type="terminology_candidate", source_text=row["source"],
@@ -468,23 +554,39 @@ def prepare_terminology(
     context = "Propose a consistent, concise Simplified Chinese glossary translation for each supplied English term. Preserve proper names where appropriate. These are unapproved proposals for human review."
     candidate_by_source = {candidate["source"].casefold(): candidate for candidate in discovered}
     row_by_source = {row["source"].casefold(): row for row in rows}
-    resume_task = None
+    profile = language.get("book_profile")
+    parallel = executor is not None and profile and profile.compact_handoff
+    resume_tasks = []
+    staged = []
     if executor is None:
         batches = translation_batches(units, active_capabilities, language, context, [])
     else:
-        resume_task = _pending_terminology_task(project, {unit.source_text.casefold() for unit in units})
-        resume_keys = {source.casefold() for source in resume_task["source_keys"]} if resume_task else set()
+        saved = _pending_terminology_tasks(project, {unit.source_text.casefold() for unit in units})
+        for task in saved:
+            resume_tasks.append(task)
+            if not parallel:
+                break
+        resume_keys = {source.casefold() for task in resume_tasks for source in task["source_keys"]}
         remaining = [unit for unit in units if unit.source_text.casefold() not in resume_keys]
-        batches = _fit_terminology_batches(
-            remaining, active_capabilities, language, context, document, project,
-            candidate_by_source, row_by_source,
-        )
-        if resume_task is not None:
-            by_source_unit = {unit.source_text.casefold(): unit for unit in units}
-            batches.insert(0, (
-                [by_source_unit[source.casefold()] for source in resume_task["source_keys"]],
-                json.dumps(resume_task["context_capsule"]["translation_batch"], ensure_ascii=False), [],
+        groups = {}
+        for unit in remaining:
+            category = unit.metadata["category"]
+            group = profile.term_class(unit.source_text, category) if profile else "all"
+            groups.setdefault(group, []).append(unit)
+        batches = []
+        for kind, group in groups.items():
+            caps = language["concept_caps"] if kind == "difficult" else active_capabilities
+            batches.extend(_fit_terminology_batches(
+                group, caps, language, context, document, project,
+                candidate_by_source, row_by_source,
             ))
+        if resume_tasks:
+            by_source_unit = {unit.source_text.casefold(): unit for unit in units}
+            batches[:0] = [
+                ([by_source_unit[source.casefold()] for source in task["source_keys"]],
+                 json.dumps(task["context_capsule"]["translation_batch"], ensure_ascii=False), [])
+                for task in resume_tasks
+            ]
     for batch_index, (batch, batch_context, batch_glossary) in enumerate(batches):
         source_keys = [unit.source_text for unit in batch]
         if executor is None:
@@ -505,7 +607,7 @@ def prepare_terminology(
                 )
                 for unit in batch
             ]
-            existing = resume_task if batch_index == 0 else None
+            existing = resume_tasks[batch_index] if batch_index < len(resume_tasks) else None
             task = existing or _terminology_task(
                 project, document, language, source_keys, snapshots, batch_context,
                 batch_index, len(batches),
@@ -516,8 +618,17 @@ def prepare_terminology(
                 with task_path.open("x", encoding="utf-8", newline="\n") as stream:
                     json.dump(task, stream, ensure_ascii=False, indent=2)
                     stream.write("\n")
-            result = executor.execute(task, model=model)
-            proposals = validate_terminology_result(project, result, task)
+            if parallel:
+                staged.append(task)
+                if batch_index + 1 < len(batches):
+                    continue
+                results = executor.execute_many(staged, model=model)
+                # Validate the entire wave before a single atomic candidates.csv replacement.
+                proposals = [proposal for saved_task, result in zip(staged, results, strict=True)
+                             for proposal in validate_terminology_result(project, result, saved_task)]
+            else:
+                result = executor.execute(task, model=model)
+                proposals = validate_terminology_result(project, result, task)
 
         current_rows = _candidate_rows_by_source(candidate_path)
         for proposal in proposals:
@@ -547,21 +658,42 @@ def prepare_terminology(
         term_by_source[row["source"].casefold()] = {
             field: row.get(field) or existing.get(field, "") for field in FIELDS
         }
-    _write_rows(terms_path, sorted(term_by_source.values(), key=lambda row: row.get("source", "").casefold()))
+    approved = sorted(term_by_source.values(), key=lambda row: row.get("source", "").casefold())
+    if not terms_path.exists() or approved != terms:
+        _write_rows(terms_path, approved)
+
+
+def term_source_pattern(source: str) -> re.Pattern[str]:
+    flags = 0 if (source.isupper() and any(ch.isalpha() for ch in source) and len(source) <= 5) else re.IGNORECASE
+    left = r"\b" if source and source[0].isalnum() else ""
+    right = r"\b" if source and source[-1].isalnum() else ""
+    return re.compile(left + re.escape(source) + right, flags)
+
+
+def strip_inline_markers(text: str) -> str:
+    return _MARKERS.sub("", text)
 
 
 def consistency_issues(units: list[TranslationUnit], glossary: list[dict[str, str]]) -> list[dict[str, str]]:
     issues = []
+    compiled = [
+        (
+            term["source"],
+            term["preferred_translation"],
+            term_source_pattern(term["source"]),
+            [value.strip() for value in term.get("forbidden_translations", "").split("|") if value.strip()],
+        )
+        for term in glossary
+    ]
     for unit in units:
         if not unit.translatable or unit.target_text is None:
             continue
-        for term in glossary:
-            source = term["source"]
-            target = term["preferred_translation"]
-            if not re.search(re.escape(source), unit.source_text, flags=re.IGNORECASE):
+        plain_source = strip_inline_markers(unit.source_text)
+        plain_target = strip_inline_markers(unit.target_text)
+        for source, target, pattern, forbidden in compiled:
+            if not pattern.search(plain_source):
                 continue
-            forbidden = [value.strip() for value in term.get("forbidden_translations", "").split("|") if value.strip()]
-            if target not in unit.target_text or any(value in unit.target_text for value in forbidden):
+            if target not in plain_target or any(value in plain_target for value in forbidden):
                 issues.append({
                     "unit_id": unit.id,
                     "severity": "P1",

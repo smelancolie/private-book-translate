@@ -8,7 +8,8 @@ import time
 import uuid
 from typing import Protocol
 
-from .batching import ensure_task_budget, fit_task_batches, provider_budgets, review_batches, translation_batches
+from .batching import (_neighbor_context, ensure_task_budget, fit_task_batches, provider_budgets,
+                       repair_context, review_batches, translation_batches, translation_output_budget)
 from .execution import (
     PatchConflict,
     SCHEMAS,
@@ -24,7 +25,7 @@ from .execution import (
     validate_review_task_current,
     validate_translation_patch,
 )
-from .glossary import consistency_issues, load_glossary
+from .glossary import consistency_issues, load_glossary, strip_inline_markers, term_source_pattern
 from .model import Document, TranslationUnit, content_hash
 from .project import load_defect_knowledge_rules
 from .providers import ProviderCapabilities, TranslationProvider
@@ -106,11 +107,8 @@ def _review_task_matches(saved: dict, candidate: dict) -> bool:
                ("reviewer_id", "translation_owner_id", "source_units", "target_units", "rubric", "context_capsule"))
 
 
-def _agent_review_evidence(project: Path, document: Document, candidate: dict,
-                           executor: ReviewExecutor, model: str, budget: int) -> dict:
+def _prepare_review_task(project: Path, document: Document, candidate: dict, rounds: list[dict]) -> tuple[dict, dict, Path]:
     task = candidate
-    control = project / "qa" / "chapter-controls" / f"{task['chapter_id']}.json"
-    rounds = read_json(control).get("rounds", []) if control.exists() else []
     for path in sorted((project / "work" / "tasks" / "review").glob("*.json")):
         saved = read_json(path)
         if saved["chapter_id"] != candidate["chapter_id"]:
@@ -142,12 +140,10 @@ def _agent_review_evidence(project: Path, document: Document, candidate: dict,
         write_json(project / "work" / "tasks" / "review" / f"{task['task_id']}.json", task)
         state = {"status": "pending"}
     evidence_path = project / "qa" / "review-evidence" / f"{task['task_id']}.json"
-    if state["status"] == "completed" or evidence_path.exists():
-        # Missing completed output is an error, never permission to redispatch.
-        evidence = read_json(evidence_path)
-    else:
-        ensure_task_budget(task, budget)
-        evidence = executor.execute(task, model=model)
+    return task, state, evidence_path
+
+
+def _finalize_review_evidence(project: Path, task: dict, state: dict, evidence_path: Path, evidence: dict) -> dict:
     try:
         validate_review_evidence_current(project, evidence, task)
     except ValueError as error:
@@ -158,6 +154,20 @@ def _agent_review_evidence(project: Path, document: Document, candidate: dict,
         write_json(evidence_path, evidence)
         set_review_task_status(project, task, "completed", evidence=str(evidence_path.relative_to(project)))
     return evidence
+
+
+def _agent_review_evidence(project: Path, document: Document, candidate: dict,
+                           executor: ReviewExecutor, model: str, budget: int) -> dict:
+    control = project / "qa" / "chapter-controls" / f"{candidate['chapter_id']}.json"
+    rounds = read_json(control).get("rounds", []) if control.exists() else []
+    task, state, evidence_path = _prepare_review_task(project, document, candidate, rounds)
+    if state["status"] == "completed" or evidence_path.exists():
+        # Missing completed output is an error, never permission to redispatch.
+        evidence = read_json(evidence_path)
+    else:
+        ensure_task_budget(task, budget)
+        evidence = executor.execute(task, model=model)
+    return _finalize_review_evidence(project, task, state, evidence_path, evidence)
 
 
 def run_chapter_qa(project: Path, document: Document, provider: TranslationProvider, language: dict, glossary: list[dict[str, str]], section_ids: set[str] | None = None) -> None:
@@ -269,8 +279,10 @@ def _agent_review_fixes(
         batches.append((batch, saved["context_capsule"]["batch"]))
     def fix_context(batch, batch_context):
         batch_ids = {unit.id for unit in batch}
-        return {"review_issues": [issue for issue in issues if issue["unit_id"] in batch_ids],
-                "translation_batch": json.loads(batch_context)}
+        previous = rounds[-2].get("issues", []) if len(rounds) > 1 else []
+        return repair_context(document, batch, {
+            "review_issues": [issue for issue in issues if issue["unit_id"] in batch_ids],
+            "translation_batch": json.loads(batch_context)}, language, previous)
 
     def pack(group):
         return [(batch, batch_context) for batch, batch_context, _ in
@@ -282,7 +294,9 @@ def _agent_review_fixes(
                                       batch_context=fix_context(batch, batch_context))
 
     batches.extend((batch, fix_context(batch, batch_context))
-                   for batch, batch_context in fit_task_batches(selected, budget, pack, draft))
+                   for batch, batch_context in fit_task_batches(
+                       selected, budget, pack, draft, output_budget=translation_output_budget(capabilities, language),
+                       consolidate=getattr(language.get("book_profile"), "continuous_handoff", False)))
     for batch, batch_context in batches:
         batch_ids = {unit.id for unit in batch}
         task_path = create_translation_task(
@@ -334,6 +348,7 @@ def run_chapter_qa_agent(
     resume_fix_task_id: str | None = None,
     capabilities: ProviderCapabilities | None = None,
     fix_capabilities: ProviderCapabilities | None = None,
+    section_id: str | None = None,
 ) -> Document:
     if reviewer_id == translation_owner_id:
         raise ValueError("reviewer_id must differ from translation_owner_id")
@@ -346,8 +361,11 @@ def run_chapter_qa_agent(
         if not isinstance(effective_translation_model, str) or not effective_translation_model.strip():
             raise ValueError("Agent chapter QA repair requires a non-empty translation_model")
         translation_model = effective_translation_model
-    budget = provider_budgets(active_capabilities, language)["review_batch_target_tokens"]
+    review_limits = provider_budgets(active_capabilities, language)
+    budget = review_limits["review_batch_target_tokens"]
     for section in document.sections:
+        if section_id is not None and section.section_id != section_id:
+            continue
         translated = [unit for unit in document.units if unit.section_id == section.section_id and unit.translatable]
         if not translated:
             continue
@@ -380,6 +398,18 @@ def run_chapter_qa_agent(
                 }
                 if learned_rules:
                     capsule["quality_rules"] = learned_rules
+                if language.get("book_profile"):
+                    start = translated.index(batch[0])
+                    capsule["batch_context"] = json.loads(_neighbor_context(
+                        translated, start, start + len(batch), context))
+                    capsule["review_route"] = language["route_key"]
+                    if language["book_profile"].compact_handoff:
+                        # Flag possible conflicts for independent assessment during
+                        # the full read, without replacing terms or inventing evidence.
+                        hints = consistency_issues(batch, capsule["glossary_slice"])
+                        if hints:
+                            capsule["possible_term_conflicts"] = [
+                                {"unit_id": h["unit_id"], "check": h["description"]} for h in hints]
                 return create_review_task(
                     document, section.section_id, reviewer_id, translation_owner_id,
                     language["review_rubric"],
@@ -391,6 +421,8 @@ def run_chapter_qa_agent(
                 translated, budget,
                 lambda group: review_batches(group, active_capabilities, language, context, language["review_rubric"]),
                 lambda batch, batch_context: task_for_batch(batch, batch_context, len(translated) - 1, len(translated)),
+                consolidate=getattr(language.get("book_profile"), "continuous_handoff", False),
+                review_output_budget=review_limits["max_output_tokens"],
             )
             expected_ids = [unit.id for unit in translated]
             batch_ids = [unit.id for batch, _ in batches for unit in batch]
@@ -415,6 +447,11 @@ def run_chapter_qa_agent(
                                     or read_json(project / "work/task-state/review" / f"{task_id}.json")["status"] == "completed")
                                for task_id, task in zip(row["evidence_task_ids"], tasks, strict=True))), None)
             if passed is not None:
+                if control_record.get("latest_round_status") == "PASS" and all(
+                    unit.qa_status == "passed" and unit.last_qa_target_hash == content_hash(unit.target_text)
+                    and unit.last_error is None for unit in translated
+                ):
+                    break
                 for unit in translated:
                     unit.qa_status = "passed"
                     unit.last_qa_target_hash = content_hash(unit.target_text)
@@ -425,16 +462,35 @@ def run_chapter_qa_agent(
             if control_record.get("latest_round_status") == "PASS":
                 control_record["latest_round_status"] = "STALE"
                 write_json(control, control_record)
-            for unit in translated:
-                unit.qa_status = "pending"
-                unit.last_qa_target_hash = None
-            _save_document(project, document)
+            if any(unit.qa_status != "pending" or unit.last_qa_target_hash is not None for unit in translated):
+                for unit in translated:
+                    unit.qa_status = "pending"
+                    unit.last_qa_target_hash = None
+                _save_document(project, document)
             evidence_task_ids = []
             issues = []
-            for task in tasks:
-                evidence = _agent_review_evidence(project, document, task, executor, review_model, budget)
-                evidence_task_ids.append(evidence["task_id"])
-                issues.extend(evidence["issues"])
+            if getattr(executor, "parallel_review", False) and hasattr(executor, "execute_many"):
+                prepared = [_prepare_review_task(project, document, task, rounds) for task in tasks]
+                pending_items = []
+                results_by_id = {}
+                for task, state, evidence_path in prepared:
+                    if state["status"] == "completed" or evidence_path.exists():
+                        results_by_id[task["task_id"]] = read_json(evidence_path)
+                    else:
+                        ensure_task_budget(task, budget)
+                        pending_items.append(task)
+                if pending_items:
+                    for task, evidence in zip(pending_items, executor.execute_many(pending_items, model=review_model), strict=True):
+                        results_by_id[task["task_id"]] = evidence
+                for task, state, evidence_path in prepared:
+                    evidence = _finalize_review_evidence(project, task, state, evidence_path, results_by_id[task["task_id"]])
+                    evidence_task_ids.append(evidence["task_id"])
+                    issues.extend(evidence["issues"])
+            else:
+                for task in tasks:
+                    evidence = _agent_review_evidence(project, document, task, executor, review_model, budget)
+                    evidence_task_ids.append(evidence["task_id"])
+                    issues.extend(evidence["issues"])
 
             full_target_digest = review_target_digest([
                 {"unit_id": unit.id, "target_text": unit.target_text or ""} for unit in translated
@@ -511,20 +567,23 @@ def run_chapter_qa_agent(
 
 def _consistency_term_hashes(translated: list, glossary: list[dict]) -> tuple[str, dict[str, str]]:
     per_term: dict[str, str] = {}
+    plain = [(unit, strip_inline_markers(unit.source_text), strip_inline_markers(unit.target_text or ""))
+             for unit in translated]
     for term in glossary:
-        pattern = re.compile(re.escape(term["source"]), re.IGNORECASE)
+        pattern = term_source_pattern(term["source"])
         preferred = term.get("preferred_translation", "")
         forbidden = [value for value in term.get("forbidden_translations", "").split("|") if value]
         matched = []
-        for unit in translated:
-            target = unit.target_text or ""
+        for unit, plain_source, plain_target in plain:
             if (
-                pattern.search(unit.source_text)
-                or (preferred and preferred in target)
-                or any(bad in target for bad in forbidden)
+                pattern.search(plain_source)
+                or (preferred and preferred in plain_target)
+                or any(bad in plain_target for bad in forbidden)
             ):
                 matched.append(unit)
-        per_term[term["source"].casefold()] = _target_hash(matched)
+        per_term[term["source"].casefold()] = content_hash(json.dumps(
+            [(unit.id, unit.section_id, unit.source_hash, unit.target_text) for unit in matched],
+            ensure_ascii=False))
     scope_hash = content_hash(json.dumps(sorted(per_term.items()), ensure_ascii=False))
     return scope_hash, per_term
 
@@ -534,16 +593,18 @@ def _consistency_candidates(project: Path, translated: list, glossary: list[dict
     occurrences = []
     candidates = []
     for term in glossary:
-        pattern = re.compile(re.escape(term["source"]), re.IGNORECASE)
+        pattern = term_source_pattern(term["source"])
         term_occurrences = []
         target_forms = set()
         for unit in translated:
-            found = list(pattern.finditer(unit.source_text))
+            plain_source = strip_inline_markers(unit.source_text)
+            found = list(pattern.finditer(plain_source))
             if not found:
                 continue
             target = unit.target_text or ""
+            plain_target = strip_inline_markers(target)
             expected = term["preferred_translation"]
-            variants = [value for value in [expected, *term.get("forbidden_translations", "").split("|")] if value and value in target]
+            variants = [value for value in [expected, *term.get("forbidden_translations", "").split("|")] if value and value in plain_target]
             if not variants:
                 variants = ["<preferred translation missing>"]
             target_forms.update(variants)
@@ -637,20 +698,25 @@ BOOK_CONSISTENCY_RESULT_SCHEMA = {
 }
 
 
-def validate_book_consistency_task_current(project: Path, task: dict) -> None:
-    document = Document.from_dict(read_json(project / "work/document.json"))
+def consistency_snapshot(project: Path, document=None):
+    if document is None:
+        document = Document.from_dict(read_json(project / "work/document.json"))
     translated = [unit for unit in document.units if unit.translatable and unit.target_text is not None]
     glossary = load_glossary(project / "glossary/terms.csv")
-    if (_target_hash(translated) != task["target_hash"]
-            or content_hash(json.dumps(glossary, ensure_ascii=False, sort_keys=True)) != task["glossary_hash"]):
+    return (_target_hash(translated), content_hash(json.dumps(glossary, ensure_ascii=False, sort_keys=True)),
+            {unit.id: unit for unit in translated})
+
+
+def validate_book_consistency_task_current(project: Path, task: dict, *, snapshot=None) -> None:
+    target_hash, glossary_hash, by_id = snapshot or consistency_snapshot(project)
+    if target_hash != task["target_hash"] or glossary_hash != task["glossary_hash"]:
         raise PatchConflict("STALE_BOOK_CONSISTENCY: targets or approved glossary changed")
-    by_id = {unit.id: unit for unit in translated}
     if any(row["unit_id"] not in by_id or by_id[row["unit_id"]].source_hash != row["source_hash"]
            for row in task["source_units"]):
         raise PatchConflict("STALE_BOOK_CONSISTENCY: source units changed")
 
 
-def validate_book_consistency_result(project: Path, result: dict, task: dict) -> None:
+def validate_book_consistency_result(project: Path, result: dict, task: dict, *, snapshot=None) -> None:
     if not isinstance(result, dict) or set(result) != set(BOOK_CONSISTENCY_RESULT_SCHEMA["required"]):
         raise ValueError("Book consistency result contains missing or unknown fields")
     if type(result["schema_version"]) is not int or result["schema_version"] != 1:
@@ -671,7 +737,7 @@ def validate_book_consistency_result(project: Path, result: dict, task: dict) ->
             raise ValueError("Book consistency issue category/severity is invalid")
         if not isinstance(issue["description"], str) or not issue["description"].strip() or not isinstance(issue["suggested_fix"], str):
             raise ValueError("Book consistency issue description/suggested_fix is invalid")
-    validate_book_consistency_task_current(project, task)
+    validate_book_consistency_task_current(project, task, snapshot=snapshot)
 
 
 def validate_book_consistency_fix_current(project: Path, task: dict) -> None:
@@ -689,6 +755,64 @@ def validate_book_consistency_fix_current(project: Path, task: dict) -> None:
             not in expected_targets
             or content_hash(json.dumps(glossary, ensure_ascii=False, sort_keys=True)) != context["glossary_hash"]):
         raise PatchConflict("STALE_BOOK_CONSISTENCY_FIX: targets or approved glossary changed")
+
+
+def _review_fingerprint(task, result):
+    return content_hash(json.dumps([task, result], sort_keys=True, ensure_ascii=False))
+
+
+def _verified_pair(project, key, fingerprint):
+    try:
+        if str(uuid.UUID(key)) != key:
+            return None
+        task = read_json(project / "work/tasks/consistency" / f"{key}.json")
+        result = read_json(project / "qa/consistency/evidence" / f"{key}.json")
+        if (_review_fingerprint(task, result) == fingerprint
+                and task["task_id"] == result["task_id"] == key and result["issues"] == []):
+            return task
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return None
+
+
+def _clean_reviews(project, report, config, glossary_hash, hashes):
+    """Only reuse a complete, validated term from the immediately preceding fix."""
+    last = report.get("rounds", [])[-1] if report.get("rounds") else {}
+    if (last.get("status") != "FIXED_RECHECK_REQUIRED" or report.get("actual_backend") != 1
+            or report.get("review_config") != config or report.get("glossary_hash") != glossary_hash):
+        return {}
+    affected = {issue["unit_id"] for issue in last["issues"]}
+    clean = {}
+    for key, fingerprint in last.get("clean_evidence", {}).items():
+        task = _verified_pair(project, key, fingerprint)
+        if not task:
+            continue
+        ctx = task["context_capsule"]
+        term = json.loads(ctx["batch"]["section_context"])["candidate_term"].casefold()
+        if (term not in hashes or hashes[term] != last["per_term_hashes"].get(term)
+                or any(row["unit_id"] in affected for row in task["source_units"])):
+            continue
+        clean.setdefault(term, []).append((task, fingerprint))
+    return clean
+
+
+def _matching_reviews(tasks, prior):
+    # Compare every regenerated batch, including neighbors, schema and the entire term scope.
+    # A local edit necessarily changed the global target hash and all new task UUIDs.
+    if not prior or len(prior) != len(tasks):
+        return {}
+    matched = {}
+    for new, (old, fingerprint) in zip(tasks, prior, strict=True):
+        if new != {**old, "task_id": new["task_id"], "target_hash": new["target_hash"]}:
+            return {}
+        matched[old["task_id"]] = fingerprint
+    return matched
+
+
+def _check_reused(project, record):
+    for key, fingerprint in record.get("reused_evidence", {}).items():
+        if not _verified_pair(project, key, fingerprint):
+            raise PatchConflict("STALE_BOOK_CONSISTENCY: reused evidence is missing or changed")
 
 
 def run_book_consistency_agent(
@@ -712,15 +836,23 @@ def run_book_consistency_agent(
     translated = [unit for unit in document.units if unit.translatable and unit.target_text is not None]
     target_hash = _target_hash(translated)
     glossary_hash = content_hash(json.dumps(glossary, ensure_ascii=False, sort_keys=True))
-    term_scope_hash, per_term_hashes = _consistency_term_hashes(translated, glossary)
     report = read_json(report_path) if report_path.exists() else {"rounds": []}
     review_config = {"reviewer_id": reviewer_id, "translation_owner_id": translation_owner_id,
                      "review_model": review_model, "rubric": language["consistency_rubric"]}
+    if language.get("book_profile"):
+        review_config["route"] = language["route_key"]
+        review_config["source"] = content_hash(json.dumps(
+            [(u.id, u.section_id, u.source_hash) for u in translated]))
+    reuse = bool(language.get("book_profile") and language["book_profile"].reuse_clean_terms)
+    if report.get("rounds") and report["rounds"][-1].get("status") == "PASS":
+        _check_reused(project, report["rounds"][-1])
     if (report.get("status") == "PASS" and report.get("actual_backend") == 1
             and report["target_hash"] == target_hash and report["glossary_hash"] == glossary_hash
             and report.get("review_config") == review_config):
         return document
     active = report.get("active_round")
+    if active is None:
+        term_scope_hash, per_term_hashes = _consistency_term_hashes(translated, glossary)
     rounds_list = report.get("rounds", [])
     has_reusable_pass = (
         report.get("status") in {"PASS", "STALE"}
@@ -742,6 +874,7 @@ def run_book_consistency_agent(
         issues, candidates = _consistency_candidates(project, translated, glossary)
         issue_unit_ids = {issue.get("unit_id") for issue in issues if issue.get("unit_id")}
         reusable_terms = report.get("passed_term_hashes", {}) if has_reusable_pass else {}
+        clean = _clean_reviews(project, report, review_config, glossary_hash, per_term_hashes) if reuse else {}
         by_id = {unit.id: unit for unit in translated}
         active = {"round": len(report["rounds"]) + 1, "phase": "review", "task_ids": [],
                   "target_hash": target_hash, "glossary_hash": glossary_hash,
@@ -756,7 +889,13 @@ def run_book_consistency_agent(
             ):
                 continue
             units = [by_id[unit_id] for unit_id in candidate["unit_ids"]]
+            category = next(t.get("category") for t in glossary if t["source"] == candidate["term"])
+            profile = language.get("book_profile")
+            caps = capabilities
+            if profile and profile.term_class(candidate["term"], category) == "difficult":
+                caps = language["concept_caps"]
             context = json.dumps({"candidate_term": candidate["term"],
+                                  **({"category": category} if profile else {}),
                                   "preferred_translation": candidate["preferred_translation"],
                                   "target_variants": candidate["target_variants"],
                                   "candidate_section_ids": candidate["section_ids"],
@@ -776,17 +915,23 @@ def run_book_consistency_agent(
                         "required_result_schema": BOOK_CONSISTENCY_RESULT_SCHEMA}
 
             batches = fit_task_batches(
-                units, review_budget,
-                lambda group: review_batches(group, capabilities, language, context, language["consistency_rubric"]),
+                units, provider_budgets(caps, language)["review_batch_target_tokens"],
+                lambda group: review_batches(group, caps, language, context, language["consistency_rubric"]),
                 lambda batch, batch_context: task_for_batch(batch, batch_context, len(units) - 1, len(units)),
             )
-            for index, (batch, batch_context) in enumerate(batches):
-                task = task_for_batch(batch, batch_context, index, len(batches))
+            fresh_tasks = [task_for_batch(batch, batch_context, index, len(batches))
+                           for index, (batch, batch_context) in enumerate(batches)]
+            matched = _matching_reviews(fresh_tasks, clean.get(term_key))
+            if matched and not issue_unit_ids.intersection(candidate["unit_ids"]):
+                active.setdefault("reused_evidence", {}).update(matched)
+                continue
+            for task in fresh_tasks:
                 write_json(project / "work/tasks/consistency" / f"{task['task_id']}.json", task)
                 active["task_ids"].append(task["task_id"])
         report.update(status="REVIEWING", target_hash=target_hash, glossary_hash=glossary_hash,
                       active_round=active, requested_backend=1, actual_backend=1, review_config=review_config)
         write_json(report_path, report)
+    _check_reused(project, active)
     if active["review_config"] != review_config:
         raise PatchConflict("BOOK_CONSISTENCY_CONFIG_CHANGED: resume with the pending review configuration")
     if active["glossary_hash"] != glossary_hash:
@@ -795,25 +940,56 @@ def run_book_consistency_agent(
         if active["target_hash"] != target_hash:
             raise PatchConflict("STALE_BOOK_CONSISTENCY: targets changed during review")
         issues = list(active["issues"])
-        for task_id in active["task_ids"]:
-            task = read_json(project / "work/tasks/consistency" / f"{task_id}.json")
-            evidence_path = project / "qa/consistency/evidence" / f"{task_id}.json"
-            if not evidence_path.exists():
-                ensure_task_budget(task, review_budget)
-            result = read_json(evidence_path) if evidence_path.exists() else executor.execute(task, model=review_model)
-            validate_book_consistency_result(project, result, task)
-            if not evidence_path.exists():
-                write_json(evidence_path, result)
-            issues.extend(result["issues"])
+        if getattr(executor, "parallel_review", False) and hasattr(executor, "execute_many"):
+            task_entries = [
+                (read_json(project / "work/tasks/consistency" / f"{task_id}.json"),
+                 project / "qa/consistency/evidence" / f"{task_id}.json")
+                for task_id in active["task_ids"]
+            ]
+            pending_consistency = []
+            results_by_id = {}
+            for task, evidence_path in task_entries:
+                if evidence_path.exists():
+                    results_by_id[task["task_id"]] = read_json(evidence_path)
+                else:
+                    caps = capabilities
+                    if language.get("book_profile") and language["book_profile"].task_class(task) == "difficult":
+                        caps = language["concept_caps"]
+                    ensure_task_budget(task, provider_budgets(caps, language)["review_batch_target_tokens"])
+                    pending_consistency.append(task)
+            if pending_consistency:
+                for task, result in zip(pending_consistency, executor.execute_many(pending_consistency, model=review_model), strict=True):
+                    results_by_id[task["task_id"]] = result
+            snapshot = consistency_snapshot(project)
+            for task, evidence_path in task_entries:
+                result = results_by_id[task["task_id"]]
+                validate_book_consistency_result(project, result, task, snapshot=snapshot)
+                if reuse and not result["issues"]:
+                    active.setdefault("clean_evidence", {})[task["task_id"]] = _review_fingerprint(task, result)
+                if not evidence_path.exists():
+                    write_json(evidence_path, result)
+                issues.extend(result["issues"])
+        else:
+            for task_id in active["task_ids"]:
+                task = read_json(project / "work/tasks/consistency" / f"{task_id}.json")
+                evidence_path = project / "qa/consistency/evidence" / f"{task_id}.json"
+                if not evidence_path.exists():
+                    ensure_task_budget(task, review_budget)
+                result = read_json(evidence_path) if evidence_path.exists() else executor.execute(task, model=review_model)
+                validate_book_consistency_result(project, result, task)
+                if not evidence_path.exists():
+                    write_json(evidence_path, result)
+                issues.extend(result["issues"])
         if not issues:
             report["rounds"].append({"round": active["round"], "issues_found": 0, "fixes_applied": 0,
                                      "status": "PASS", "evidence_task_ids": active["task_ids"],
+                                     "reused_evidence": active.get("reused_evidence", {}),
                                      "reviewer_id": reviewer_id, "review_model": review_model})
             report.pop("active_round")
             report.update(
                 status="PASS", target_hash=target_hash, glossary_hash=glossary_hash,
-                term_scope_hash=active.get("term_scope_hash", term_scope_hash),
-                passed_term_hashes=active.get("per_term_hashes", per_term_hashes),
+                term_scope_hash=active.get("term_scope_hash"),
+                passed_term_hashes=active.get("per_term_hashes", {}),
             )
             write_json(report_path, report)
             return document
@@ -824,18 +1000,20 @@ def run_book_consistency_agent(
             context = json.dumps({"purpose": "fix book consistency findings"}, ensure_ascii=False)
             def fix_context(batch, batch_context):
                 batch_ids = {unit.id for unit in batch}
-                return {"consistency_issues": [issue for issue in issues if issue["unit_id"] in batch_ids],
+                return repair_context(document, batch, {"consistency_issues": [issue for issue in issues if issue["unit_id"] in batch_ids],
                         "consistency_round": active["round"], "translation_batch": json.loads(batch_context),
-                        "book_target_hash": target_hash, "glossary_hash": glossary_hash}
+                        "book_target_hash": target_hash, "glossary_hash": glossary_hash}, language)
 
             batches = fit_task_batches(
                 units, fix_budget,
                 lambda group: [(batch, batch_context) for batch, batch_context, _ in
                                translation_batches(group, active_fix_capabilities, language, context, glossary)],
                 lambda batch, batch_context: build_translation_task(
-                    project, document, section.section_id, translation_owner_id,
+                    project, document, section.section_id,
+                    language.get("assignments", {}).get(section.section_id, (translation_owner_id,))[0],
                     unit_ids=[unit.id for unit in batch], batch_context=fix_context(batch, batch_context),
                 ),
+                output_budget=translation_output_budget(active_fix_capabilities, language),
             )
             for batch, batch_context in batches:
                 active["fix_batches"].append({"chapter_id": section.section_id,
@@ -847,11 +1025,14 @@ def run_book_consistency_agent(
         batch = active["fix_batches"][active["fix_index"]]
         if active["pending_fix_task_id"] is None:
             task_path = create_translation_task(
-                project, batch["chapter_id"], translation_owner_id, unit_ids=batch["unit_ids"],
-                batch_context={"consistency_issues": [issue for issue in active["issues"] if issue["unit_id"] in batch["unit_ids"]],
+                project, batch["chapter_id"],
+                language.get("assignments", {}).get(batch["chapter_id"], (translation_owner_id,))[0],
+                unit_ids=batch["unit_ids"],
+                batch_context=repair_context(document, [u for u in document.units if u.id in batch["unit_ids"]],
+                               {"consistency_issues": [issue for issue in active["issues"] if issue["unit_id"] in batch["unit_ids"]],
                                "consistency_round": active["round"], "translation_batch": batch["translation_batch"],
                                "book_target_hash": _target_hash([unit for unit in document.units if unit.translatable and unit.target_text is not None]),
-                               "glossary_hash": glossary_hash},
+                               "glossary_hash": glossary_hash}, language),
             )
             active["pending_fix_task_id"] = task_path.stem
             active["fix_task_ids"].append(task_path.stem)
@@ -894,6 +1075,9 @@ def run_book_consistency_agent(
         raise RuntimeError("BOOK_CONSISTENCY_FIX_NO_TARGET_CHANGE: findings require a changed target before recheck")
     report["rounds"].append({"round": active["round"], "issues_found": len(active["issues"]),
                              "fixes_applied": active["fixes_applied"], "status": "FIXED_RECHECK_REQUIRED",
+                             **({"clean_evidence": active.get("clean_evidence", {}),
+                                 "per_term_hashes": active["per_term_hashes"],
+                                 "reused_evidence": active.get("reused_evidence", {})} if reuse else {}),
                              "issues": active["issues"], "evidence_task_ids": active["task_ids"],
                              "fix_task_ids": active["fix_task_ids"], "reviewer_id": reviewer_id,
                              "review_model": review_model})
@@ -917,6 +1101,8 @@ def validate_qa(project: Path, document: Document) -> None:
     report = read_json(report_path)
     if report.get("status") != "PASS":
         raise ValueError("Book-level consistency QA has not passed")
+    if report.get("rounds"):
+        _check_reused(project, report["rounds"][-1])
     translated = [unit for unit in document.units if unit.translatable and unit.target_text is not None]
     if report.get("target_hash") != _target_hash(translated):
         raise ValueError("Book-level consistency QA is stale for the current targets")

@@ -8,6 +8,7 @@ import unittest
 import test_agent_review as fixtures
 from private_translate.core.pipeline import build_project, validate_project
 from private_translate.core.project import create_project
+from private_translate.core.providers import ProviderCapabilities
 from private_translate.core.state import read_json
 from private_translate.host import (
     advance_host_run, finish_host_spotcheck, get_host_request, get_project_status,
@@ -231,6 +232,60 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct host workers"):
             start_host_spotcheck(project, seed=17, reviewer_a_id="worker:a", reviewer_b_id="WORKER:A")
         self.assertFalse((project / "qa/spotcheck/active.json").exists())
+
+    def test_parallel_review_dispatches_all_chapter_batches_and_resumes_partial(self):
+        small_caps = ProviderCapabilities("local-host", "host-model", 4500, 600, True, True)
+        body = "\n\n".join(
+            f"Paragraph {i}: philosophical reflection on finitude, disappointment, and ordinary language in everyday life."
+            for i in range(1, 35)
+        )
+        source = self.temp_root / "long-chapter.md"
+        source.write_text(f"# Chapter One\n\n{body}\n", encoding="utf-8")
+        project = create_project(source, projects_dir=self.temp_root / "workspaces")
+
+        request = advance_host_run(project, capabilities=small_caps, agent_model="agent-1",
+                                   review_model="review-1", reviewer_id="host:r1", parallel_review=True)
+        while request["status"] in {"awaiting_host", "terminology_ready"} and (
+            not request["tasks"] or request["tasks"][0]["task"]["task_type"] != "chapter_review"
+        ):
+            for item in request["tasks"]:
+                submit_host_result(project, self.result(item))
+            request = advance_host_run(project, capabilities=small_caps, agent_model="agent-1",
+                                       review_model="review-1", reviewer_id="host:r1", parallel_review=True)
+
+        self.assertEqual(request["status"], "awaiting_host")
+        self.assertGreater(len(request["tasks"]), 1)
+        self.assertTrue(all(item["task"]["task_type"] == "chapter_review" for item in request["tasks"]))
+
+        first = request["tasks"][0]
+        submit_host_result(project, self.result(first))
+        partial = get_host_request(project)
+        self.assertEqual(partial["status"], "awaiting_host")
+        self.assertEqual(len(partial["tasks"]), len(request["tasks"]) - 1)
+
+        for item in partial["tasks"]:
+            submit_host_result(project, self.result(item))
+        self.assertEqual(get_host_request(project)["status"], "results_ready")
+        request = advance_host_run(project, capabilities=small_caps, agent_model="agent-1",
+                                   review_model="review-1", reviewer_id="host:r1", parallel_review=True)
+        while request["status"] == "awaiting_host":
+            for item in request["tasks"]:
+                submit_host_result(project, self.result(item))
+            request = advance_host_run(project, capabilities=small_caps, agent_model="agent-1",
+                                       review_model="review-1", reviewer_id="host:r1", parallel_review=True)
+        self.assertEqual(request["status"], "spotcheck_pending")
+
+    def test_source_fast_check_skips_reparse_until_source_changes(self):
+        from unittest.mock import patch
+        from private_translate.core.pipeline import assert_project_source_current
+
+        project, _ = self.project()
+        self.advance(project)
+        with patch("private_translate.core.pipeline._adapter", side_effect=AssertionError("should not reparse")):
+            assert_project_source_current(project)
+        (project / "source" / "book.md").write_text("# Chapter\n\nTampered.\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Source changed"):
+            assert_project_source_current(project)
 
 
 if __name__ == "__main__":

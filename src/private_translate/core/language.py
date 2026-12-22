@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+
+
+def passage_checks(rows, checks):
+    """Source cues for a full read. These are never issues or automatic edits."""
+    return [{"units": ids, "check": hint} for pattern, hint in checks
+            if (ids := [key for key, text in rows if re.search(pattern, text, re.IGNORECASE)])]
 
 
 def load_language_package(source_language: str, target_language: str) -> dict:

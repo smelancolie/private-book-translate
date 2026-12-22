@@ -7,6 +7,7 @@ import uuid
 
 from private_translate.core.glossary import (
     FIELDS,
+    consistency_issues,
     discover_candidates,
     prepare_terminology,
     validate_terminology_result,
@@ -99,10 +100,11 @@ class HostTerminologyTests(unittest.TestCase):
         self.assertEqual(task["owner_id"], "agent:terminology-owner")
         self.assertEqual(task["source_keys"], ["North Star"])
         self.assertEqual(task["candidate_snapshots"][0]["discovery"]["occurrence_count"], "3")
-        with (project / "glossary" / "candidates.csv").open(encoding="utf-8", newline="") as stream:
+        self.assertTrue((project / "glossary" / "candidates.csv").read_bytes().startswith(b"\xef\xbb\xbf"))
+        with (project / "glossary" / "candidates.csv").open(encoding="utf-8-sig", newline="") as stream:
             row = next(row for row in csv.DictReader(stream) if row["source"] == "North Star")
         self.assertEqual((row["preferred_translation"], row["status"]), ("术语：North Star", "proposed"))
-        with (project / "glossary" / "terms.csv").open(encoding="utf-8", newline="") as stream:
+        with (project / "glossary" / "terms.csv").open(encoding="utf-8-sig", newline="") as stream:
             self.assertEqual(list(csv.DictReader(stream)), [])
 
     def test_pending_multi_batch_tasks_resume_with_the_same_ids(self):
@@ -138,7 +140,7 @@ class HostTerminologyTests(unittest.TestCase):
             for task in executor.tasks
         ))
         self.assertEqual(set(executor.models), {"gpt-6-luna"})
-        with (project / "glossary" / "candidates.csv").open(encoding="utf-8", newline="") as stream:
+        with (project / "glossary" / "candidates.csv").open(encoding="utf-8-sig", newline="") as stream:
             rows = list(csv.DictReader(stream))
         self.assertGreaterEqual(len(rows), 2)
         self.assertTrue(all(row["preferred_translation"] for row in rows))
@@ -200,10 +202,10 @@ class HostTerminologyTests(unittest.TestCase):
             ],
         }
         candidate_path = project / "glossary" / "candidates.csv"
-        with candidate_path.open(encoding="utf-8", newline="") as stream:
+        with candidate_path.open(encoding="utf-8-sig", newline="") as stream:
             rows = list(csv.DictReader(stream))
         rows[0]["status"] = "approved"
-        with candidate_path.open("w", encoding="utf-8", newline="") as stream:
+        with candidate_path.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=FIELDS)
             writer.writeheader()
             writer.writerows(rows)
@@ -252,6 +254,70 @@ class HostTerminologyTests(unittest.TestCase):
             validate_terminology_task_current(project, task)
         with self.assertRaisesRegex(ValueError, "STALE_TERMINOLOGY_TASK"):
             validate_terminology_result(project, result, task)
+
+    def test_specialist_term_discovery_filters_edge_stopwords_and_long_book_noise(self):
+        short_text = (
+            "# Chapter\n\n"
+            "In a conversation with Beckett’s writing, political romanticism is central.\n\n"
+            "Another time, a conversation with Beckett’s writing notes political romanticism is rare.\n\n"
+            "Self-consciousness marks the relation between text and life.\n\n"
+            "Self-consciousness again shapes the relation between thought and speech.\n"
+        )
+        _, short_doc = self.project(short_text)
+        short_sources = {item["source"].casefold() for item in discover_candidates(short_doc)}
+        self.assertIn("political romanticism", short_sources)
+        self.assertIn("self-consciousness", short_sources)
+        for noisy in (
+            "a conversation with",
+            "conversation with",
+            "romanticism is",
+            "relation between",
+            "beckett s writing",
+        ):
+            self.assertNotIn(noisy, short_sources)
+
+        paragraphs = [f"Neutral filler paragraph number {index}." for index in range(205)]
+        paragraphs[0] = "Jena romanticism shapes modern aesthetics."
+        paragraphs[1] = "Jena romanticism returns in later fragments."
+        paragraphs[2] = "Jena romanticism resists closure."
+        paragraphs[3] = "Jena romanticism questions totality."
+        paragraphs[4] = "Jena romanticism endures."
+        paragraphs[5] = "A passing mention of rare oscillation appears here."
+        paragraphs[6] = "One more rare oscillation appears here."
+        paragraphs[7] = "The post-Christian horizon shifts quietly."
+        paragraphs[8] = "Another post-Christian debate unfolds."
+        paragraphs[9] = "Phenomenology of Spirit opens the section."
+        paragraphs[10] = "Phenomenology of Spirit closes the section."
+        _, long_doc = self.project("# Long Book\n\n" + "\n\n".join(paragraphs) + "\n")
+        long_sources = {item["source"].casefold() for item in discover_candidates(long_doc)}
+        self.assertIn("jena romanticism", long_sources)
+        self.assertIn("post-christian", long_sources)
+        self.assertIn("phenomenology of spirit", long_sources)
+        self.assertNotIn("rare oscillation", long_sources)
+
+    def test_consistency_issues_respects_word_boundaries_acronyms_and_inline_markers(self):
+        from private_translate.core.model import TranslationUnit
+
+        u1 = TranslationUnit.create(
+            section_id="ch-1", type="paragraph",
+            source_text="This mind and hand read ⟦P0⟧Leaves of Grass⟦/P0⟧ carefully.",
+            translatable=True, source_language="en", target_language="zh-Hans",
+            locator={"path": [0]},
+        )
+        u1.target_text = "这颗心灵与双手细读了《⟦P0⟧草叶集⟦/P0⟧》。"
+        u2 = TranslationUnit.create(
+            section_id="ch-1", type="paragraph",
+            source_text="See ND 42 for details.",
+            translatable=True, source_language="en", target_language="zh-Hans",
+            locator={"path": [1]},
+        )
+        u2.target_text = "详见原文第 42 页。"
+        glossary = [
+            {"source": "ND", "preferred_translation": "ND"},
+            {"source": "Leaves of Grass", "preferred_translation": "《草叶集》"},
+        ]
+        issues = consistency_issues([u1, u2], glossary)
+        self.assertEqual([issue["unit_id"] for issue in issues], [u2.id])
 
 
 if __name__ == "__main__":

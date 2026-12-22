@@ -45,20 +45,69 @@ def ensure_task_budget(task: dict, budget: int) -> None:
 
 
 def fit_task_batches(units: list[TranslationUnit], budget: int,
-                     pack: Callable, build_task: Callable) -> list[tuple[list[TranslationUnit], str]]:
+                     pack: Callable, build_task: Callable, *, output_budget=None,
+                     consolidate=False, review_output_budget=None) -> list[tuple[list[TranslationUnit], str]]:
     """Fit the complete native task, keeping the existing bounded context packing."""
+    def fits(batch, context):
+        task = build_task(batch, context)
+        # Reserve a full replacement even when compact edits are available.
+        output = 220 + sum(60 + max(estimate_tokens(u.source_text), estimate_tokens(u.target_text or ""))
+                           for u in batch) if output_budget is not None else 0
+        if len(batch) == 1:
+            ensure_task_budget(task, budget)
+            if output_budget is not None and output > output_budget:
+                raise ValueError(f"Single unit exceeds estimated output budget ({output} > {output_budget})")
+            return True
+        return task_input_tokens(task) <= budget and (output_budget is None or output <= output_budget)
+
     fitted = []
     for batch, context in pack(units):
-        task = build_task(batch, context)
-        if task_input_tokens(task) <= budget:
+        if fits(batch, context):
             fitted.append((batch, context))
-        elif len(batch) > 1:
-            middle = len(batch) // 2
-            fitted.extend(fit_task_batches(batch[:middle], budget, pack, build_task))
-            fitted.extend(fit_task_batches(batch[middle:], budget, pack, build_task))
         else:
-            ensure_task_budget(task, budget)
-    return fitted
+            middle = len(batch) // 2
+            fitted.extend(fit_task_batches(batch[:middle], budget, pack, build_task, output_budget=output_budget))
+            fitted.extend(fit_task_batches(batch[middle:], budget, pack, build_task, output_budget=output_budget))
+    if not consolidate or len(fitted) < 2:
+        return fitted
+    # Recursive bisection leaves small fragments at different split boundaries.
+    # Only join intact, contiguous batches after rebuilding the full native task.
+    merged = [fitted[0]]
+    for batch, context in fitted[1:]:
+        joined = merged[-1][0] + batch
+        # Leave space for a finding per unit plus the coverage list and summary.
+        # The estimate limits merging only. Never truncate a review to this count.
+        if review_output_budget is not None and 220 + 160 * len(joined) > review_output_budget:
+            merged.append((batch, context))
+            continue
+        candidate = pack(joined)
+        if len(candidate) == 1 and candidate[0][0] == joined and fits(*candidate[0]):
+            merged[-1] = candidate[0]
+        else:
+            merged.append((batch, context))
+    return merged
+
+
+def translation_output_budget(capabilities, language):
+    if language.get("book_profile"):
+        return provider_budgets(capabilities, language)["max_output_tokens"]
+    return None
+
+
+def repair_context(document, batch, context, language, previous=()):
+    if not language.get("book_profile"):
+        return context
+    ids = {u.id for u in batch}
+    chapter = [u for u in document.units if u.section_id == batch[0].section_id and u.translatable]
+    neighbors = {}
+    for i, unit in enumerate(chapter):
+        if unit.id in ids:
+            neighbors[unit.id] = json.loads(_neighbor_context(chapter, i, i + 1, ""))["neighbors"]
+    return {**context, "translation_batch": {**context["translation_batch"], "neighbors": []},
+            "current_targets": {u.id: u.target_text for u in batch},
+            "adjacent": neighbors,
+            "previous_issues": [issue for issue in previous if issue["unit_id"] in ids],
+            "repair_rules": language["repair_rules"]}
 
 
 def _markers_balanced_before(text: str, position: int) -> bool:

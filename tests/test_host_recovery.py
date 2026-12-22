@@ -78,10 +78,10 @@ class HostRecoveryTests(unittest.TestCase):
                     [task["task_id"]],
                 )
                 self.assertEqual(read_json(project / "work/host/results" / f"{task['task_id']}.json"), result)
-                with (project / "glossary/candidates.csv").open(encoding="utf-8", newline="") as stream:
+                with (project / "glossary/candidates.csv").open(encoding="utf-8-sig", newline="") as stream:
                     rows = list(csv.DictReader(stream))
                 self.assertTrue(all(row["status"] == "proposed" for row in rows))
-                with (project / "glossary/terms.csv").open(encoding="utf-8", newline="") as stream:
+                with (project / "glossary/terms.csv").open(encoding="utf-8-sig", newline="") as stream:
                     self.assertEqual(list(csv.DictReader(stream)), [])
 
     def test_applied_terminology_rejects_manual_and_partial_changes(self):
@@ -89,7 +89,7 @@ class HostRecoveryTests(unittest.TestCase):
         self.terminology_result(project)
         self.interrupt_terminology(project, "candidate_csv")
         candidates = project / "glossary/candidates.csv"
-        with candidates.open(encoding="utf-8", newline="") as stream:
+        with candidates.open(encoding="utf-8-sig", newline="") as stream:
             applied = list(csv.DictReader(stream))
         for field, value in (("status", "approved"), ("notes", "manual note"),
                              ("preferred_translation", "different proposal"), ("preferred_translation", "")):

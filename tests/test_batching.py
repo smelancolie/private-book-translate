@@ -61,7 +61,8 @@ class BatchingTests(unittest.TestCase):
     def test_openai_compatible_provider_reports_configurable_capabilities(self):
         from unittest.mock import patch
 
-        with patch.dict("os.environ", {
+        # Restoring the whole process environment drops empty Git variables on Windows.
+        with patch("os.environ", {
             "PRIVATE_TRANSLATE_MAX_CONTEXT_TOKENS": "32000",
             "PRIVATE_TRANSLATE_MAX_OUTPUT_TOKENS": "4000",
         }):

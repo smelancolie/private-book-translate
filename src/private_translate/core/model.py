@@ -110,7 +110,8 @@ class TranslationUnit:
     def from_dict(cls, value: dict[str, Any]) -> TranslationUnit:
         fields = dict(value)
         fields.setdefault("source_parent_id", fields["id"])
-        fields.setdefault("structure_hash", structure_hash(fields["type"], fields.get("metadata", {})))
+        if "structure_hash" not in fields:
+            fields["structure_hash"] = structure_hash(fields["type"], fields.get("metadata", {}))
         return cls(**fields)
 
 

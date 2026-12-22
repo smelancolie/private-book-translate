@@ -11,7 +11,7 @@ import uuid
 from .glossary import load_glossary
 from .language import load_language_package
 from .model import Document, TranslationUnit, content_hash
-from .project import load_defect_knowledge_rules
+from .project import _markers_balanced, load_defect_knowledge_rules
 from .state import read_json, write_json
 
 
@@ -434,6 +434,7 @@ def _validate_patch_against_document(project: Path, patch: dict, document: Docum
         expected = Counter(unit["protected_tokens"])
         observed = Counter(_protected_tokens(entry["target_text"]))
         _require(observed == expected, f"Protected marker or proper-noun placeholder corruption in unit {unit_id}")
+        _require(_markers_balanced(entry["target_text"]), f"Unbalanced protected markers in unit {unit_id}")
         for occurrence in occurrences_by_unit.get(unit_id, []):
             locked = occurrence["placeholder"] if occurrence.get("placeholder") else occurrence["rendering"]
             _require(locked in entry["target_text"], f"Locked proper-noun contract violation in unit {unit_id}: expected {locked}")

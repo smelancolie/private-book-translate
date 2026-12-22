@@ -12,10 +12,10 @@ from private_translate.formats.markdown import MarkdownAdapter
 from private_translate.formats.epub import EpubAdapter
 from .glossary import load_glossary, prepare_terminology
 from .language import load_language_package
-from .model import Document
+from .model import Document, content_hash_bytes, content_hash
 from .batching import (
-    ensure_task_budget, fit_task_batches, maximum_unit_tokens, provider_budgets,
-    split_oversized_units, translation_batches,
+    ensure_task_budget, estimate_tokens, fit_task_batches, maximum_unit_tokens, provider_budgets,
+    split_oversized_units, translation_batches, translation_output_budget,
 )
 from .providers import OpenAICompatibleProvider, ProviderCapabilities, TranslationProvider
 from .routing import ModelRouting
@@ -100,10 +100,13 @@ def _translate_agent(
     language: dict, glossary: list[dict[str, str]], executor: AgentExecutor,
     model: str,
     resume_task_id: str | None = None,
+    *, section_id: str | None = None, owner_id: str = "agent:translation-owner",
 ) -> Document:
-    owner_id = "agent:translation-owner"
     budget = provider_budgets(capabilities, language)["translation_batch_target_tokens"]
+    output = translation_output_budget(capabilities, language)
     for section, units in _pending_by_section(document):
+        if section_id is not None and section.section_id != section_id:
+            continue
         context = json.dumps({"section": section.title}, ensure_ascii=False)
         def pack(group):
             return [(batch, batch_context) for batch, batch_context, _ in
@@ -121,9 +124,9 @@ def _translate_agent(
             batch = [unit for unit in units if unit.id in selected]
             remaining = [unit for unit in units if unit.id not in selected]
             batches = [(batch, json.dumps(saved["context_capsule"]["batch"], ensure_ascii=False))]
-            batches.extend(fit_task_batches(remaining, budget, pack, draft))
+            batches.extend(fit_task_batches(remaining, budget, pack, draft, output_budget=output))
         else:
-            batches = fit_task_batches(units, budget, pack, draft)
+            batches = fit_task_batches(units, budget, pack, draft, output_budget=output)
         for batch, batch_context in batches:
             task_path = create_translation_task(
                 project, section.section_id, owner_id,
@@ -193,7 +196,39 @@ def _copy_markdown_assets(project: Path, document: Document) -> None:
         shutil.copy2(source, destination)
 
 
+def _source_bytes_unchanged(project: Path, manifest: dict, document: Document) -> bool:
+    if (
+        not document.source_file_sha256
+        or not document.source_fingerprint
+        or not document.structure_fingerprint
+        or document.source_language != manifest["source_language"]
+        or document.target_language != manifest["target_language"]
+    ):
+        return False
+    source_path = project / manifest["source_file"]
+    if not source_path.is_file():
+        return False
+    if content_hash_bytes(source_path.read_bytes()) != document.source_file_sha256:
+        return False
+    if manifest["format"] == "markdown":
+        source_root = source_path.parent.resolve()
+        for asset in document.assets:
+            parsed = urlsplit(asset.path)
+            if parsed.scheme or parsed.netloc or not parsed.path or parsed.path.startswith("/"):
+                continue
+            try:
+                asset_path = (source_root / unquote(parsed.path)).resolve(strict=True)
+                asset_path.relative_to(source_root)
+            except (OSError, ValueError):
+                return False
+            if content_hash_bytes(asset_path.read_bytes()) != asset.source_hash:
+                return False
+    return True
+
+
 def _assert_source_current(project: Path, manifest: dict, document: Document, adapter) -> None:
+    if _source_bytes_unchanged(project, manifest, document):
+        return
     source = adapter.import_file(project / manifest["source_file"], manifest["source_language"], manifest["target_language"])
     if (
         source.source_file_sha256 != document.source_file_sha256
@@ -207,6 +242,8 @@ def assert_project_source_current(project: Path) -> None:
     project, manifest, document = _load_project(project)
     if document is None:
         raise ValueError("Project has not been parsed; call advance_host_run first")
+    if _source_bytes_unchanged(project, manifest, document):
+        return
     _assert_source_current(project, manifest, document, _adapter(manifest["format"]))
 
 
@@ -304,11 +341,26 @@ def run_project(
         )
         max_unit_tokens = maximum_unit_tokens(active_capabilities, language)
     source_path = project / manifest["source_file"]
-    fresh = _adapter(manifest["format"]).import_file(source_path, manifest["source_language"], manifest["target_language"])
-    split_oversized_units(fresh, max_unit_tokens)
-    if saved is not None:
-        fresh = merge_saved_state(fresh, saved)
-    write_json(project / "work" / "document.json", fresh.to_dict())
+    if (
+        saved is not None
+        and _source_bytes_unchanged(project, manifest, saved)
+        and all(unit.source_parent_id == unit.id for unit in saved.units)
+        and all(not unit.translatable or estimate_tokens(unit.source_text) <= max_unit_tokens for unit in saved.units)
+    ):
+        fresh = saved
+    else:
+        fresh = _adapter(manifest["format"]).import_file(source_path, manifest["source_language"], manifest["target_language"])
+        split_oversized_units(fresh, max_unit_tokens)
+        if saved is not None:
+            fresh = merge_saved_state(fresh, saved)
+        write_json(project / "work" / "document.json", fresh.to_dict())
+    if active_routing.profile:
+        if not hasattr(auxiliary_executor, "run_sections") or backend != "agent" or selected_review_backend != "agent":
+            raise ValueError("Single-window profiles require the native host")
+        language["book_profile"] = active_routing.profile
+        language["concept_caps"] = active_routing.chapter_review.capabilities
+        language["route_key"] = content_hash(json.dumps(active_routing.to_dict(), sort_keys=True))
+        language["assignments"] = active_routing.profile.assignments(fresh)
     prepare_terminology(
         project, fresh, active_provider, language,
         executor=auxiliary_executor,
@@ -319,13 +371,13 @@ def run_project(
         _write_run_state(project, "terminology_ready")
         return []
     glossary = load_glossary(project / "glossary" / "terms.csv")
-    if backend == "agent":
+    if backend == "agent" and not active_routing.profile:
         fresh = _translate_agent(
             fresh, project, active_routing.translation.capabilities, language, glossary,
             agent_executor, active_routing.translation.model,
             resume_task_id=resume_translation_task_id,
         )
-    else:
+    elif backend != "agent":
         _translate(fresh, project, active_provider, language, glossary)
     if selected_review_backend == "agent":
         consistency_path = project / "qa" / "book-consistency.json"
@@ -343,17 +395,20 @@ def run_project(
         for _ in range(3):
             if auxiliary_executor is None:
                 run_book_consistency(project, fresh, active_provider, language, glossary)
-            fresh = run_chapter_qa_agent(
-                project, fresh, active_provider, language, glossary, review_executor,
-                reviewer_id=reviewer_id, translation_owner_id=translation_owner_id,
-                review_model=active_routing.chapter_review.model,
-                translation_backend=1 if backend == "agent" else 2,
-                translation_executor=agent_executor if backend == "agent" else None,
-                translation_model=active_routing.repair.model,
-                resume_fix_task_id=resume_fix_task_id,
-                capabilities=active_routing.chapter_review.capabilities,
-                fix_capabilities=active_routing.repair.capabilities,
-            )
+            if active_routing.profile:
+                fresh = auxiliary_executor.run_sections(fresh, active_routing, language, glossary, reviewer_id)
+            else:
+                fresh = run_chapter_qa_agent(
+                    project, fresh, active_provider, language, glossary, review_executor,
+                    reviewer_id=reviewer_id, translation_owner_id=translation_owner_id,
+                    review_model=active_routing.chapter_review.model,
+                    translation_backend=1 if backend == "agent" else 2,
+                    translation_executor=agent_executor if backend == "agent" else None,
+                    translation_model=active_routing.repair.model,
+                    resume_fix_task_id=resume_fix_task_id,
+                    capabilities=active_routing.chapter_review.capabilities,
+                    fix_capabilities=active_routing.repair.capabilities,
+                )
             resume_fix_task_id = None
             if auxiliary_executor is not None:
                 fresh = run_book_consistency_agent(

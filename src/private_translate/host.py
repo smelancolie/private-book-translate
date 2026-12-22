@@ -7,25 +7,30 @@ import json
 from pathlib import Path
 import uuid
 
-from .core.batching import ensure_task_budget, fit_task_batches, provider_budgets, translation_batches
+from .core.batching import (ensure_task_budget, fit_task_batches, provider_budgets, task_input_tokens,
+                            repair_context, translation_batches, translation_output_budget)
 from .core.execution import (
-    apply_translation_patch, build_translation_task, create_translation_task,
+    PatchConflict, apply_translation_patch, build_translation_task, create_translation_task,
     load_translation_task, validate_translation_patch, validate_review_evidence_current,
 )
-from .core.glossary import load_glossary, validate_terminology_result, validate_terminology_task_current
+from .core.glossary import load_glossary, seed_decisions, validate_terminology_result, validate_terminology_task_current
 from .core.language import load_language_package
 from .core.model import content_hash
+from .core.packets import (add_passage_checks, compact_view, continuous_view, load_packet, packet_path,
+                           prepare_refinement, restore_result, save_packet, worker_view)
 from .core.providers import ProviderCapabilities
 from .core.qa import (
     validate_book_consistency_result, validate_book_consistency_task_current,
-    validate_book_consistency_fix_current,
+    validate_book_consistency_fix_current, consistency_snapshot, run_chapter_qa_agent,
 )
 from .core.pipeline import (
-    _load_project, _write_run_state, assert_project_source_current, run_project,
+    _load_project, _translate_agent, _write_run_state, assert_project_source_current, run_project,
 )
-from .core.project import DEFAULT_PROJECTS_DIR, list_projects as _list_project_records
+from .core.project import (
+    DEFAULT_PROJECTS_DIR, import_draft_translation, list_projects as _list_project_records,
+)
 from .core.routing import (
-    MODEL_TIERS, ModelRouting, ModelSlot, load_project_routing, save_project_routing,
+    MODEL_TIERS, BookProfile, ModelRouting, ModelSlot, load_project_routing, save_project_routing,
 )
 from .core.spotcheck import (
     REVIEWERS, STRATA, _round_dirs, _run_directory, _stratum,
@@ -35,13 +40,31 @@ from .core.spotcheck import (
     finalize_spotcheck_round, validate_spotcheck_evidence_current,
 )
 from .core.state import read_json, write_json
+from .core.window import (estimate_host_work, finish_host_call, get_host_calibration,
+                          get_window_status, record_host_usage, reserve_call)
+from .core.worker import compact_task, consistency_groups, expand_translation, share_consistency_texts
+
+
+def single_window_routing(profile: BookProfile, *, fast_context: int, fast_output: int,
+                          strong_context: int, strong_output: int) -> ModelRouting:
+    """Explicit book presets. The caller must verify availability on the selected host."""
+    fast, strong = {
+        "codex": ("gpt-6-luna", "gpt-6.3-astra"),
+        "antigravity": ("gemini-helium", "gemini-4-neon"),
+    }[profile.platform]
+    return ModelRouting.single_window(
+        profile,
+        fast=ProviderCapabilities(profile.platform, fast, fast_context, fast_output, True, True),
+        strong=ProviderCapabilities(profile.platform, strong, strong_context, strong_output, True, True),
+    )
 
 
 class HostTaskPending(Exception):
     """Yield control to the host instead of blocking inside executor.execute."""
 
-    def __init__(self, task: dict, model: str):
+    def __init__(self, task: dict, model: str, *, tasks: list[dict] | None = None):
         self.task = task
+        self.tasks = list(tasks) if tasks is not None else [task]
         self.model = model
         super().__init__(f"Host task pending: {task['task_id']}")
 
@@ -57,8 +80,64 @@ def _response_path(project: Path, task_id: str) -> Path:
 
 
 class FileHostExecutor:
-    def __init__(self, project: Path):
+    def __init__(self, project: Path, *, parallel_review: bool = False):
         self.project = project
+        self.parallel_review = parallel_review
+        self.section_tasks = {}
+
+    def run_sections(self, document, routing, language, glossary, reviewer_id):
+        """One outstanding task per chapter. Unrelated chapters may advance independently."""
+        outstanding = self.section_tasks
+        self.section_tasks = {}
+        pending = []
+        sizes = {}
+        for unit in document.units:
+            if unit.translatable:
+                sizes[unit.section_id] = sizes.get(unit.section_id, 0) + len(unit.source_text)
+        if not outstanding.keys() <= sizes.keys():
+            raise ValueError("A pending chapter disappeared")
+        # Drain existing work first, then prefer longer chapters. Do not lose other
+        # in-flight IDs when one worker returns early.
+        limit = routing.profile.translators + routing.profile.reviewers
+        chapter_executor = FileHostExecutor(self.project)
+        for chapter in sorted(sizes, key=lambda k: (k not in outstanding, -sizes[k])):
+            if len(pending) >= limit and chapter not in outstanding:
+                break
+            previous = outstanding.get(chapter)
+            translation_id = fix_id = None
+            if previous:
+                task_id = previous["task_id"]
+                if not _response_path(self.project, task_id).exists():
+                    pending.append(previous)
+                    continue
+                if previous["task_type"] == "translation":
+                    archive = self.project / "work/patches/translation" / f"{task_id}.json"
+                    if not archive.exists():
+                        if previous["context_capsule"]["batch"].get("review_issues"):
+                            fix_id = task_id
+                        else:
+                            translation_id = task_id
+            owner, reviewer_index = language["assignments"][chapter]
+            try:
+                document = _translate_agent(
+                    document, self.project, routing.translation.capabilities, language, glossary,
+                    chapter_executor, routing.translation.model, translation_id, section_id=chapter, owner_id=owner)
+                document = run_chapter_qa_agent(
+                    self.project, document, None, language, glossary, chapter_executor,
+                    reviewer_id=f"{reviewer_id}:{reviewer_index}", translation_owner_id=owner,
+                    review_model=routing.chapter_review.model, translation_backend=1,
+                    translation_executor=chapter_executor, translation_model=routing.repair.model,
+                    resume_fix_task_id=fix_id, capabilities=routing.chapter_review.capabilities,
+                    fix_capabilities=routing.repair.capabilities, section_id=chapter)
+            except HostTaskPending as blocked:
+                pending.append(blocked.task)
+                # Patch application returns a replacement Document. Do not let an
+                # older in-memory copy overwrite another chapter's accepted result.
+                if previous:
+                    _, _, document = _load_project(self.project)
+        if pending:
+            raise HostTaskPending(pending[0], routing.slot_for_task(pending[0]).model, tasks=pending)
+        return document
 
     def execute(self, task: dict, *, model: str) -> dict:
         response = _response_path(self.project, task["task_id"])
@@ -66,16 +145,31 @@ class FileHostExecutor:
             return read_json(response)
         raise HostTaskPending(task, model)
 
+    def execute_many(self, tasks: list[dict], *, model: str) -> list[dict]:
+        missing = [task for task in tasks if not _response_path(self.project, task["task_id"]).exists()]
+        if missing:
+            raise HostTaskPending(missing[0], model, tasks=missing)
+        return [read_json(_response_path(self.project, task["task_id"])) for task in tasks]
+
 
 def _request_path(project: Path) -> Path:
     return project / "work" / "host" / "request.json"
 
 
-def _dispatch(task: dict, model: str, tier: str | None = None) -> dict:
+def _dispatch(task: dict, model: str, tier: str | None = None, *, routing=None) -> dict:
     payload = {"task": task, "model": model,
                "worker_id": task.get("owner_id") or task["reviewer_id"]}
     if tier is not None:
         payload["tier"] = tier
+    if routing and routing.profile:
+        profile = routing.profile
+        slot = routing.slot_for_task(task)
+        if model != slot.model or tier != slot.tier:
+            raise ValueError("Single-window model or tier mismatch")
+        payload.update(platform=profile.platform, reasoning_effort=profile.effort(task),
+                       speed="standard" if profile.platform == "codex" else "default")
+        if task["task_type"] in {"book_consistency", "terminology"}:
+            payload["worker_id"] += f":{task['task_type']}:{slot.tier}:{payload['reasoning_effort']}"
     return payload
 
 
@@ -101,7 +195,30 @@ def get_host_request(project: Path) -> dict:
                             if not _response_path(project, item["task"]["task_id"]).exists()]
         if not request["tasks"]:
             request["status"] = "results_ready"
+        if "call_groups" in request:
+            missing = {item["task"]["task_id"] for item in request["tasks"]}
+            request["call_groups"] = [[key for key in group if key in missing]
+                                      for group in request["call_groups"] if missing.intersection(group)]
     return request
+
+
+def _group_consistency_calls(project, routing, dispatched):
+    manifest = read_json(project / "project.json")
+    language = load_language_package(manifest["source_language"], manifest["target_language"])
+    by_id = {i["task"]["task_id"]: i for i in dispatched}
+    by_worker = {}
+    for item in dispatched:
+        by_worker.setdefault(item["worker_id"], []).append(item["task"])
+    groups = []
+    for tasks in by_worker.values():
+        slot = routing.slot_for_task(tasks[0])
+        limits = provider_budgets(slot.capabilities, language)
+        for group in consistency_groups(tasks, limits, compact=routing.profile.compact_handoff):
+            lane = len(groups) % routing.profile.consistency_reviewers
+            for key in group:
+                by_id[key]["worker_id"] += f":{lane}"
+            groups.append(group)
+    return groups
 
 
 def get_project_status(project: Path) -> dict:
@@ -121,7 +238,9 @@ def get_project_status(project: Path) -> dict:
         "not_run" if document_path.exists() else "imported"
     )
     request = get_host_request(project)
+    window = get_window_status(project)
     return {"project_id": manifest["project_id"], "status": status,
+            **({"window": window} if window["status"] != "unmetered" else {}),
             "unit_counts": counts, "host_status": request["status"],
             "pending_task_ids": [item["task"]["task_id"] for item in request["tasks"]]}
 
@@ -135,25 +254,406 @@ def list_projects(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> list[dict]:
     return results
 
 
-def submit_host_result(project: Path, result: dict) -> dict:
+def seed_terminology_decisions(project: Path, *, previous: Path) -> dict:
+    """Opt in to carrying manual decisions from a verified copy of this exact book."""
+    assert_project_source_current(previous)
+    return seed_decisions(project, previous)
+
+
+def prepare_host_call(project: Path, task_ids: list[str], *, worker: str, platform: str,
+                      model: str, tier: str, reasoning_effort: str, speed: str,
+                      five: float, week: float, forecast: dict) -> dict:
+    """Reserve a measured call. forecast covers the remaining queue and tail, excluding this call."""
+    first, payload, _ = _project_call(project, task_ids, platform=platform, model=model,
+                                      tier=tier, reasoning_effort=reasoning_effort, speed=speed)
+    reserve_call(project, first, task_ids, worker, five=five, week=week, forecast=forecast)
+    return payload
+
+
+def _project_call(project, task_ids, *, platform, model, tier, reasoning_effort, speed,
+                  pending=None, routing=None, packet=False):
+    project = project.resolve(strict=True)
+    if not task_ids or len(task_ids) != len(set(task_ids)):
+        raise ValueError("Expected distinct pending task IDs")
+    if pending is None:
+        pending = {item["task"]["task_id"]: item for item in get_host_request(project)["tasks"]}
+    if not set(task_ids) <= pending.keys():
+        raise ValueError("Expected pending tasks")
+    first = pending[task_ids[0]]
+    expected = dict(platform=platform, model=model, reasoning_effort=reasoning_effort, speed=speed,
+                    tier=tier, worker_id=first["worker_id"])
+    routing = routing or load_project_routing(project)
+    if not routing or not routing.profile:
+        raise ValueError("Expected a single-window profile")
+    tasks = []
+    for key in task_ids:
+        item = pending[key]
+        if any(item.get(k) != v for k, v in expected.items()):
+            raise ValueError("Worker selection does not match the requested route")
+        task = item["task"]
+        if len(task_ids) > 1 and task["task_type"] != "book_consistency":
+            raise ValueError("Only consistency evidence can share pairs")
+        tasks.append(compact_task(task))
+    payload = tasks[0] if len(tasks) == 1 else share_consistency_texts(tasks)
+    caps = routing.slot_for_task(first["task"]).capabilities
+    manifest = read_json(project / "project.json")
+    language = load_language_package(manifest["source_language"], manifest["target_language"])
+    limits = provider_budgets(caps, language)
+    limit = limits["translation_batch_target_tokens" if tasks[0]["task_type"] in {"translation", "terminology"}
+                   else "review_batch_target_tokens"]
+    if task_input_tokens(payload) > limit or (len(tasks) > 1 and
+            sum(160 + 120 * len(t["unit_ids"]) for t in tasks) > limits["max_output_tokens"]):
+        raise ValueError("Worker call exceeds budget. Split grouped consistency tasks")
+    if packet and routing.profile.continuous_handoff:
+        checks = list(language.get("passage_checks", ()))
+        if routing.profile.efficient_refinement and (
+                payload.get("task_type") == "chapter_review" or
+                (payload.get("context_capsule", {}).get("batch") or {}).get("current_targets")):
+            checks.extend(language.get("refinement_checks", ()))
+            prepare_refinement(payload)
+        add_passage_checks(payload, checks)
+    return first, payload, limit
+
+
+def _packet_calls(project):
+    path = project / "state/host-window.json"
+    if not path.exists():
+        raise ValueError("Record a host quota snapshot before packet dispatch")
+    calls = read_json(path)["calls"]
+    if any("packet_id" not in c and "finished" not in c for c in calls):
+        raise ValueError("Finish existing non-packet calls before switching dispatch methods")
+    return {c["packet_id"]: c for c in calls if "packet_id" in c}
+
+
+def read_worker_packet(project: Path, packet_id: str, *, worker: str, known_rules=None,
+                       continue_from=None) -> dict:
+    """Worker-side read. Omit both acknowledgements after any context loss."""
+    call = _packet_calls(project).get(packet_id)
+    if not call or call["worker"] != worker or "finished" in call:
+        raise ValueError("Expected this worker's active packet")
+    if call.get("continuous"):
+        # A previous ID acknowledges that exact live context. Any mismatch is a cold read.
+        version = None
+        if continue_from and continue_from == call.get("previous"):
+            version = call.get("previous_rules")
+        return continuous_view(load_packet(project, call), worker, known_rules=version)
+    view = compact_view if call.get("compact") else worker_view
+    return view(load_packet(project, call), worker, known_rules=known_rules)
+
+
+class _InvalidOutput(ValueError):
+    def __init__(self, call, reason, **details):
+        super().__init__(reason)
+        self.report = dict(status="correction_required", worker=call["worker"],
+                           packet_id=call["packet_id"], reason=reason, **details)
+
+
+def _checked_packet(project, call):
+    """Validate all members of this delivery before committing any of them."""
+    payload = load_packet(project, call)
+    path = packet_path(project, call["packet_id"], output=True)
+
+    def unique_fields(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise _InvalidOutput(call, "Duplicate JSON field")
+        return obj
+
+    def invalid_number(_):
+        raise _InvalidOutput(call, "Non-finite JSON number")
+
+    try:
+        output = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields,
+                            parse_constant=invalid_number)
+        # Reject unpaired escaped surrogates before the UTF-8 atomic write.
+        json.dumps(output, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except FileNotFoundError as error:
+        raise _InvalidOutput(call, "Missing worker output") from error
+    except json.JSONDecodeError as error:
+        raise _InvalidOutput(call, error.msg, line=error.lineno, column=error.colno) from error
+    except _InvalidOutput:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise _InvalidOutput(call, "Invalid UTF-8 or JSON value") from error
+    results = output if isinstance(output, list) else [output]
+    if (not all(isinstance(row, dict) and isinstance(row.get("task_id"), str) for row in results)
+            or sorted(row["task_id"] for row in results) != sorted(call["task_ids"])):
+        raise _InvalidOutput(call, "Expected one result per reserved task")
+    checked = []
+    for result in results:
+        try:
+            restored = restore_result(payload, result, compact=call.get("compact", False),
+                                      continuous=call.get("continuous", False))
+            checked.append(_validated_host_result(project, restored, worker=call["worker"]))
+        except PatchConflict:
+            raise
+        except (ValueError, TypeError, KeyError) as error:
+            raise _InvalidOutput(call, str(error)[:200]) from error
+    return checked
+
+
+def preflight_worker_result(project: Path, packet_id: str, *, worker: str) -> dict:
+    """Read-only check. Success does not submit, apply, or release a call."""
+    project = project.resolve(strict=True)
+    call = _packet_calls(project).get(packet_id)
+    if not call or call["worker"] != worker or "finished" in call:
+        raise ValueError("Expected this worker's active packet")
+    try:
+        _checked_packet(project, call)
+    except _InvalidOutput as error:
+        return error.report
+    return dict(status="ready", packet_id=packet_id, worker=worker)
+
+
+def _collect_packet(project, call, *, worker, tokens=None, failed=False):
+    if not call or call["worker"] != worker:
+        raise ValueError("Unknown packet or incorrect worker")
+    if "finished" in call:
+        if call["failed"] != failed:
+            raise ValueError("Conflicting completion")
+        return
+    ids = call["task_ids"]
+    if not failed:
+        for path, result in _checked_packet(project, call):
+            _store_host_result(path, result)
+    finish_host_call(project, worker, ids, failed=failed, tokens=tokens)
+
+
+def _session_budget(selection, previous, used):
+    """Bound the gap when the monitor has not yet counted the just-finished generation."""
+    session = selection.get("session_id")
+    if not isinstance(session, str) or not session.strip():
+        raise ValueError("Continuous handoff requires a live session_id")
+    if not previous or previous.get("session_id") != session:
+        return used, {"session_id": session, "session_packets": 1}
+    meta = dict(session_id=session, session_packets=previous["session_packets"] + 1)
+    if not previous.get("failed"):
+        meta.update(previous=previous["packet_id"], previous_rules=previous.get("rules_version"))
+    if selection.get("context_through") != previous["packet_id"]:
+        # A reported output of zero is meaningful only on a completed telemetry record.
+        output = previous.get("tokens", {}).get("output", previous["output_reserve"])
+        floor = previous["context_tokens"] + previous["input_estimate"] + output
+        used = max(used, floor)
+    return used, meta
+
+
+def host_cycle(project: Path, *, completed=(), plan=None, usage=None, bilingual=False,
+               max_in_flight=None) -> dict:
+    """Collect notifications, advance once and reserve ready work. Never wait for workers.
+
+    Begin with advance_host_run or start_host_spotcheck. The local plan callback receives
+    only a small description and returns prepare_host_call kwargs, or None to defer.
+    Explicitly resume after manual approvals and finish spotchecks separately.
+    """
+    project = project.resolve(strict=True)
+    if max_in_flight is not None and (type(max_in_flight) is not int or max_in_flight < 1):
+        raise ValueError("Expected a positive host concurrency limit")
+    calls = _packet_calls(project)
+    corrections = []
+    for notice in completed:
+        key = notice["packet_id"]
+        try:
+            _collect_packet(project, calls.get(key), **{k: v for k, v in notice.items() if k != "packet_id"})
+        except _InvalidOutput as error:
+            if not calls[key].get("preflight"):
+                raise
+            corrections.append(error.report)
+    if usage is not None:
+        record_host_usage(project, **usage)
+    current = _packet_calls(project)
+    active = [c for c in current.values() if "finished" not in c]
+    req = get_host_request(project)
+    if corrections:
+        return dict(status="correction_required", operation=req.get("operation"), pending=len(req["tasks"]),
+                    dispatch=[], deferred=[], corrections=corrections,
+                    waiting=[dict(worker=c["worker"], packet_id=c["packet_id"]) for c in active])
+    pending_ids = {i["task"]["task_id"] for i in req["tasks"]}
+    closing = any(not set(c["task_ids"]) <= pending_ids for c in active)
+    if not closing and req.get("operation") == "run" and req["status"] in {"awaiting_host", "results_ready"}:
+        # Also recover a crash after the last finish but before advance.
+        stored = read_json(_request_path(project))
+        # Terminology and consistency apply atomically only after the whole request
+        # returns. Do not repeatedly rescan the entire book on partial deliveries.
+        partial_chapters = any(i["task"]["task_type"] in {"translation", "chapter_review"}
+                               for i in stored["tasks"])
+        if req["status"] == "results_ready" or (partial_chapters and len(req["tasks"]) < len(stored["tasks"])):
+            req = advance_host_run(project, reviewer_id=stored["reviewer_id"], bilingual=bilingual)
+    result = dict(status=req["status"], operation=req.get("operation"), pending=len(req["tasks"]),
+                  dispatch=[], waiting=[dict(worker=c["worker"], packet_id=c["packet_id"])
+                                        for c in active], deferred=[])
+    if closing:
+        result["status"] = "completion_required"
+        return result
+    if req["status"] != "awaiting_host":
+        return result
+    by_id = {i["task"]["task_id"]: i for i in req["tasks"]}
+    routing = load_project_routing(project)
+    if not routing or not routing.profile:
+        raise ValueError("Expected a single-window profile")
+    compact = routing.profile.compact_handoff
+    continuous = routing.profile.continuous_handoff
+    view = continuous_view if continuous else compact_view if compact else worker_view
+    latest = {c["worker_id"]: c for c in current.values()} if continuous else {}
+    busy = {c["worker_id"] for c in active}
+    groups = req.get("call_groups", [[key] for key in by_id])
+    if continuous:
+        def continues_chapter(ids):
+            item = by_id[ids[0]]
+            chapter = item["task"].get("chapter_id")
+            return bool(chapter and latest.get(item["worker_id"], {}).get("chapter") == chapter)
+        groups = sorted(groups, key=continues_chapter, reverse=True)
+    for ids in groups:
+        if max_in_flight and len(active) + len(result["dispatch"]) >= max_in_flight:
+            break
+        item = by_id[ids[0]]
+        logical = item["worker_id"]
+        if logical in busy:
+            continue
+        busy.add(logical)
+        route = {k: item[k] for k in ("platform", "model", "speed", "tier", "reasoning_effort")}
+        first, payload, limit = _project_call(project, ids, pending=by_id, routing=routing, packet=True, **route)
+        task = first["task"]
+        repair = (task.get("context_capsule", {}).get("batch") or {}).get("current_targets")
+        info = dict(worker_id=logical, kind="repair" if repair else task["task_type"],
+                    tasks=len(ids), input_estimate=task_input_tokens(view(payload, logical)), **route)
+        if compact:
+            caps = routing.slot_for_task(task).capabilities
+            info.update(context_limit=caps.max_context_tokens, output_reserve=caps.max_output_tokens,
+                        chapter=task.get("chapter_id"))
+        previous = latest.get(logical)
+        if previous:
+            info.update(last_packet_id=previous["packet_id"], session_packets=previous["session_packets"])
+        selection = plan(dict(info)) if plan else None
+        if selection is None:
+            result["deferred"].append(info)
+            continue
+        if any(selection.get(k) != v for k, v in route.items()):
+            raise ValueError("Worker selection does not match the requested route")
+        worker = selection["worker"]
+        cold = info["input_estimate"]
+        if cold > limit:
+            raise ValueError("Worker packet exceeds input budget")
+        if compact:
+            used = selection.get("context_tokens")
+            ceiling = selection.get("context_limit", info["context_limit"])
+            if used is None:
+                result["deferred"].append({**info, "reason": "context_unknown"})
+                continue
+            if type(used) is not int or used < 0 or type(ceiling) is not int or ceiling <= 0:
+                raise ValueError("Invalid live context size")
+            if continuous:
+                used, session = _session_budget(selection, previous, used)
+                default_cap = 5 if routing.profile.efficient_refinement and task["task_type"] in {
+                    "translation", "chapter_review"} else None
+                cap = selection.get("max_session_packets", default_cap)
+                if cap is not None:
+                    if type(cap) is not int or cap < 1:
+                        raise ValueError("Invalid session packet limit")
+                    if session["session_packets"] > cap:
+                        result["deferred"].append({**info, "reason": "session_limit"})
+                        continue
+            if used + cold + info["output_reserve"] > min(ceiling, info["context_limit"]):
+                result["deferred"].append({**info, "reason": "context_full"})
+                continue
+        forecast = selection["forecast"]
+        five, week = selection["five"], selection["week"]
+        if five <= 0 or week <= 0 or forecast["seconds"] <= 0:
+            raise ValueError("Supply positive calibrated costs and a time forecast")
+        status = get_window_status(project, remaining_seconds=forecast["seconds"],
+                                   remaining_five=five + forecast["five"],
+                                   remaining_week=week + forecast["week"])
+        if status["status"] != "within_forecast":
+            result["deferred"].append({**info, "reason": "at_risk"})
+            continue
+        packet = save_packet(project, payload)
+        packet["input_estimate"] = cold
+        if compact:
+            packet.update(compact=True, context_tokens=used, context_limit=min(ceiling, info["context_limit"]),
+                          chapter=info["chapter"])
+        if continuous:
+            packet.update(continuous=True, output_reserve=info["output_reserve"], **session)
+            if routing.profile.efficient_refinement:
+                packet["preflight"] = True
+            if task["task_type"] in {"translation", "chapter_review"}:
+                packet["rules_version"] = view(payload, worker)["rules_version"]
+        reserve_call(project, first, ids, worker, five=five, week=week, forecast=forecast, packet=packet)
+        key = packet["packet_id"]
+        result["dispatch"].append(dict(worker=worker, packet_id=key, kind=info["kind"],
+                                       output=packet_path(project, key, output=True).relative_to(project).as_posix()))
+        if (continuous and packet.get("rules_version")
+                and packet["rules_version"] == packet.get("previous_rules")):
+            result["dispatch"][-1]["continue_from"] = packet["previous"]
+    return result
+
+
+def handle_host_event(project: Path, *, enqueue, plan, completed=(), usage=None,
+                      max_in_flight=None, bilingual=False, notify_correction=None):
+    """Nonblocking adapter for a host completion hook. Return only exceptions and gates.
+
+    enqueue must immediately hand a packet to the bound real host worker and return True
+    when queued. Unconfirmed packets stay reserved for explicit reconciliation.
+    """
+    cycle = host_cycle(project, completed=completed, plan=plan, usage=usage, bilingual=bilingual,
+                       max_in_flight=max_in_flight)
+    if cycle["status"] == "correction_required":
+        if notify_correction is not None:
+            for notice in cycle["corrections"]:
+                notify_correction(dict(notice))
+        return cycle
+    for index, job in enumerate(cycle["dispatch"]):
+        if enqueue(dict(job)) is not True:
+            return dict(status="check_delivery", unconfirmed=cycle["dispatch"][index:])
+    if cycle["status"] == "awaiting_host" and not cycle["deferred"]:
+        return None
+    return {k: cycle[k] for k in ("status", "operation", "pending", "deferred", "waiting")}
+
+
+def submit_host_result(project: Path, result: dict, *, worker: str | None = None) -> dict:
     """Validate and store a result. advance/finish commits it through the core."""
+    return _store_host_result(*_validated_host_result(project, result, worker=worker))
+
+
+def _validated_host_result(project, result, *, worker):
     project = project.resolve(strict=True)
     if not isinstance(result, dict):
         raise ValueError("Host result must be a JSON object")
     response = _response_path(project, result.get("task_id"))
+    if set(result) == {"task_id", "translations"}:
+        # A retry may arrive after advance has already replaced request.json.
+        original = load_translation_task(project, result["task_id"])
+        if response.exists():
+            saved = read_json(response)
+            item = {"task": original, "model": saved.get("model"), "reasoning_effort": saved.get("reasoning_effort")}
+        else:
+            item = next((i for i in read_json(_request_path(project))["tasks"]
+                         if i["task"]["task_id"] == result["task_id"]), None)
+            if not item or "reasoning_effort" not in item or original != item["task"]:
+                raise ValueError("Invalid compact task")
+        routing = load_project_routing(project)
+        result = expand_translation(item, result, ordered=bool(
+            routing and routing.profile and routing.profile.continuous_handoff))
     if response.exists():
         if read_json(response) != result:
             raise ValueError("Host task already has a different result")
-        return {"status": "result_stored", "task_id": result["task_id"]}
+        return response, result
     request = read_json(_request_path(project))
     item = next((item for item in request["tasks"]
                  if item["task"]["task_id"] == result["task_id"]), None)
     if request["status"] != "awaiting_host" or item is None:
         raise ValueError("Host result does not belong to the pending request")
+    if "platform" in item:
+        meter = project / "state/host-window.json"
+        if meter.exists() and not any(
+                c["worker"] == worker and result["task_id"] in c["task_ids"] and "finished" not in c
+                for c in read_json(meter)["calls"]):
+            raise ValueError("Missing or incorrect worker reservation")
+        for field in ("model", "reasoning_effort"):
+            if field in result and result[field] != item[field]:
+                raise ValueError("Worker reported a different model or reasoning effort")
     assert_project_source_current(project)
     task = item["task"]
-    _validate_auxiliary_task_current(project, task)
     if task["task_type"] == "translation":
+        _validate_auxiliary_task_current(project, task)
         validate_translation_patch(project, result)
     elif task["task_type"] == "chapter_review":
         validate_review_evidence_current(project, result, task)
@@ -166,8 +666,13 @@ def submit_host_result(project: Path, result: dict) -> dict:
         validate_spotcheck_evidence_current(project, document, project / request["directory"], task, result)
     else:
         raise ValueError("Unknown host task type")
-    write_json(response, result)
-    return {"status": "result_stored", "task_id": task["task_id"]}
+    return response, result
+
+
+def _store_host_result(response, result):
+    if not response.exists():
+        write_json(response, result)
+    return {"status": "result_stored", "task_id": result["task_id"]}
 
 
 def _resolve_run_routing(
@@ -201,11 +706,14 @@ def advance_host_run(
     routing: ModelRouting | None = None,
     bilingual: bool = False, agent_model: str | None = None,
     review_model: str | None = None, reviewer_id: str = "host:chapter-reviewer",
+    parallel_review: bool = False,
 ) -> dict:
-    """Run until the next Agent task or candidate output, then return immediately.
+    """Run until the next Agent task(s) or candidate output, then return immediately.
 
     Use the same capabilities/routing settings throughout one pending run. All
     model tasks, including terminology and consistency, execute in the host.
+    When parallel_review=True, all pending read-only review batches for the
+    current chapter or book-consistency round are returned together.
     """
     project = project.resolve(strict=True)
     active_routing = _resolve_run_routing(
@@ -214,23 +722,48 @@ def advance_host_run(
     )
     pending = get_host_request(project)
     resume_translation = resume_fix = None
+    meter = get_window_status(project)
+    if meter["status"] != "unmetered":
+        saved = load_project_routing(project)
+        if (not active_routing.profile or meter["platform"] != active_routing.profile.platform
+                or (saved and saved.profile and active_routing != saved)):
+            raise ValueError("Wrong routing for the recorded window")
+    section_tasks = {}
     stop_after_terminology = False
     if pending["status"] in {"awaiting_host", "results_ready"}:
         if pending["operation"] != "run":
             raise ValueError("Finish the pending host spotcheck before running the project")
         assert_project_source_current(project)
-        task = read_json(_request_path(project))["tasks"][0]["task"]
-        result = read_json(_response_path(project, task["task_id"])) if pending["status"] == "results_ready" else None
-        _validate_auxiliary_task_current(project, task, result)
-        if pending["status"] == "awaiting_host":
+        saved = load_project_routing(project)
+        if (active_routing.profile or (saved and saved.profile)) and (
+            active_routing != saved or pending.get("reviewer_id") != reviewer_id
+        ):
+            raise ValueError("Pending request requires the original routing and reviewer")
+        stored_tasks = [item["task"] for item in read_json(_request_path(project))["tasks"]]
+        if active_routing.profile and all(t["task_type"] == "chapter_review" or (
+                t["task_type"] == "translation" and not t["context_capsule"]["batch"].get("consistency_issues"))
+                for t in stored_tasks):
+            section_tasks = {t["chapter_id"]: t for t in stored_tasks}
+        snapshot = None
+        for stored_task in stored_tasks:
+            if stored_task["task_type"] == "book_consistency":
+                snapshot = snapshot or consistency_snapshot(project)
+                validate_book_consistency_task_current(project, stored_task, snapshot=snapshot)
+                continue
+            result = read_json(_response_path(project, stored_task["task_id"])) if pending["status"] == "results_ready" else None
+            _validate_auxiliary_task_current(project, stored_task, result)
+        if pending["status"] == "awaiting_host" and (
+                not section_tasks or len(pending["tasks"]) == len(stored_tasks)):
             return pending
+        task = stored_tasks[0]
         stop_after_terminology = task["task_type"] == "terminology"
         if task["task_type"] == "translation":
             if (task["context_capsule"].get("batch") or {}).get("review_issues"):
                 resume_fix = task["task_id"]
             elif not (task["context_capsule"].get("batch") or {}).get("consistency_issues"):
                 resume_translation = task["task_id"]
-    executor = FileHostExecutor(project)
+    executor = FileHostExecutor(project, parallel_review=parallel_review or bool(active_routing.profile))
+    executor.section_tasks = section_tasks
     try:
         outputs = run_project(
             project, routing=active_routing, auxiliary_executor=executor, bilingual=bilingual,
@@ -241,10 +774,18 @@ def advance_host_run(
             stop_after_terminology=stop_after_terminology,
         )
     except HostTaskPending as pending_task:
-        slot = active_routing.slot_for_task(pending_task.task)
         save_project_routing(project, active_routing)
+        dispatched = [
+            _dispatch(t, active_routing.slot_for_task(t).model, tier=active_routing.slot_for_task(t).tier,
+                      routing=active_routing)
+            for t in pending_task.tasks
+        ]
         request = {"status": "awaiting_host", "operation": "run",
-                   "tasks": [_dispatch(pending_task.task, pending_task.model, tier=slot.tier)]}
+                   "tasks": dispatched}
+        if active_routing.profile:
+            request["reviewer_id"] = reviewer_id
+            if pending_task.task["task_type"] == "book_consistency":
+                request["call_groups"] = _group_consistency_calls(project, active_routing, dispatched)
         _write_run_state(project, "awaiting_host", host_task_id=pending_task.task["task_id"])
     else:
         save_project_routing(project, active_routing)
@@ -283,6 +824,9 @@ def start_host_spotcheck(
         selected_model = saved.spotcheck.model
         selected_tier = tier or saved.spotcheck.tier
         selected_capabilities = capabilities or saved.spotcheck.capabilities
+    if saved and saved.profile and (routing not in (None, saved) or selected_model != saved.spotcheck.model
+            or selected_tier != saved.spotcheck.tier or selected_capabilities != saved.spotcheck.capabilities):
+        raise ValueError("Spotcheck requires the saved single-window route")
     if get_host_request(project)["status"] in {"awaiting_host", "results_ready"}:
         raise ValueError("A host request is already pending; resume it before starting another")
     if not reviewer_a_id.strip() or not reviewer_b_id.strip() or reviewer_a_id.casefold() == reviewer_b_id.casefold():
@@ -315,7 +859,7 @@ def start_host_spotcheck(
                 write_json(directory / "tasks" / name, task)
             write_json(directory / "tasks" / f"{slot}.manifest.json", {"slot": slot, "batches": batch_names})
         for task in slot_tasks:
-            dispatched.append(_dispatch(task, selected_model, tier=selected_tier))
+            dispatched.append(_dispatch(task, selected_model, tier=selected_tier, routing=routing or saved))
     request = {"status": "awaiting_host", "operation": "spotcheck",
                "directory": directory.relative_to(project).as_posix(),
                "tasks": dispatched}
@@ -386,7 +930,11 @@ def start_host_spotcheck_repair(
     if document is None:
         raise ValueError("Project has not been parsed")
 
-    active_routing = routing or load_project_routing(project)
+    saved = load_project_routing(project)
+    active_routing = routing or saved
+    if saved and saved.profile and (routing not in (None, saved) or capabilities is not None
+                                    or model not in (None, saved.repair.model)):
+        raise ValueError("Spotcheck repair requires the saved single-window route")
     if active_routing is not None and capabilities is None:
         repair_slot = active_routing.repair
         repair_model = model or repair_slot.model
@@ -433,6 +981,10 @@ def start_host_spotcheck_repair(
     language = load_language_package(manifest["source_language"], manifest["target_language"])
     glossary = load_glossary(project / "glossary" / "terms.csv")
     budget = provider_budgets(repair_caps, language)["translation_batch_target_tokens"]
+    profile = active_routing.profile if active_routing else None
+    if profile:
+        language["book_profile"] = profile
+        assignments = profile.assignments(document)
     findings_context = [
         {
             "family_id": family["family_id"],
@@ -451,6 +1003,8 @@ def start_host_spotcheck_repair(
     dispatched = []
     remaining_unit_ids = []
     for section in document.sections:
+        if profile:
+            owner_id = assignments[section.section_id][0]
         selected = [
             unit for unit in document.units
             if unit.section_id == section.section_id and unit.id in target_ids
@@ -466,10 +1020,10 @@ def start_host_spotcheck_repair(
             ]
 
         def batch_payload(batch, batch_context):
-            return {
+            return repair_context(document, batch, {
                 "spotcheck_findings": findings_context,
                 "translation_batch": json.loads(batch_context),
-            }
+            }, language)
 
         def draft(batch, batch_context):
             return build_translation_task(
@@ -478,7 +1032,8 @@ def start_host_spotcheck_repair(
                 batch_context=batch_payload(batch, batch_context),
             )
 
-        chapter_batches = fit_task_batches(selected, budget, pack, draft)
+        chapter_batches = fit_task_batches(selected, budget, pack, draft,
+                                           output_budget=translation_output_budget(repair_caps, language))
         first_batch, first_context = chapter_batches[0]
         task_path = create_translation_task(
             project, section.section_id, owner_id,
@@ -487,7 +1042,7 @@ def start_host_spotcheck_repair(
         )
         task = load_translation_task(project, task_path.stem)
         ensure_task_budget(task, budget)
-        dispatched.append(_dispatch(task, repair_model, tier=repair_tier))
+        dispatched.append(_dispatch(task, repair_model, tier=repair_tier, routing=active_routing))
         for overflow_batch, _ in chapter_batches[1:]:
             remaining_unit_ids.extend(unit.id for unit in overflow_batch)
 
