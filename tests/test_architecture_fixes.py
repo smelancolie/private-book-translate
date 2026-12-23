@@ -221,7 +221,7 @@ class ArchitectureReviewFixesTests(unittest.TestCase):
         req = start_host_spotcheck(project, seed=31, reviewer_a_id="worker:a", reviewer_b_id="worker:b")
         para_sample = next(
             s for item in req["tasks"] for s in item["task"]["assigned_samples"]
-            if s["stratum"] == "paragraph"
+            if s["type"] == "paragraph"  # The paragraph stratum also contains the heading.
         )
         for item in req["tasks"]:
             task = item["task"]

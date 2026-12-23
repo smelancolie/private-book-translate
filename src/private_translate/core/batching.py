@@ -94,6 +94,47 @@ def translation_output_budget(capabilities, language):
     return None
 
 
+def draft_batch(chapter, pending, budget, output, build, instruction):
+    """Fit the longest contiguous prefix of the pending queue for one host call.
+
+    Check the full native envelope, even when the worker only sees compact rows.
+    Keep real chapter neighbors across resumed calls and bisection boundaries.
+    """
+    start = chapter.index(pending[0])
+    stop = start
+    reserve = 220
+    for unit in pending:
+        if stop >= len(chapter) or chapter[stop].id != unit.id:
+            break
+        reserve += 60 + estimate_tokens(unit.source_text)
+        if reserve > output:
+            break
+        stop += 1
+    if stop == start:
+        raise ValueError("Single unit exceeds estimated output budget")
+    low, high = 1, stop - start
+    size = high
+    best = None
+    while low <= high:
+        rows = pending[:size]
+        context = json.loads(_neighbor_context(chapter, start, start + size, instruction))
+        context["reading_draft"] = True
+        # New tasks leave render-only offsets on the document. Older pending
+        # tasks lack this flag and must still reproduce their exact snapshots.
+        context["host_mark_paths"] = True
+        encoded = json.dumps(context, ensure_ascii=False)
+        task = build(rows, encoded)
+        if task_input_tokens(task) <= budget:
+            best = (rows, encoded)
+            low = size + 1
+        else:
+            if size == 1:
+                ensure_task_budget(task, budget)
+            high = size - 1
+        size = (low + high) // 2
+    return best
+
+
 def repair_context(document, batch, context, language, previous=()):
     if not language.get("book_profile"):
         return context

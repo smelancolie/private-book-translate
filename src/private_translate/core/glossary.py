@@ -9,7 +9,7 @@ import re
 import tempfile
 import uuid
 
-from .batching import provider_budgets, task_input_tokens, translation_batches
+from .batching import _neighbor_context, provider_budgets, task_input_tokens, translation_batches
 from .language import load_language_package
 from .model import Document, TranslationUnit, content_hash
 from .providers import ProviderCapabilities
@@ -285,6 +285,7 @@ def _terminology_task(
         "schema_version": 1,
         "task_id": str(uuid.uuid4()),
         "task_type": "terminology",
+        **({"reading_draft": True} if language.get("reading_draft") else {}),
         "owner_id": _TERMINOLOGY_OWNER_ID,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "project_id": manifest["project_id"],
@@ -461,34 +462,65 @@ def _fit_terminology_batches(
     budget = limits["translation_batch_target_tokens"]
     compact = language.get("book_profile") and language["book_profile"].compact_handoff
 
+    def overflow(batch, batch_context):
+        source_keys = [unit.source_text for unit in batch]
+        snapshots = [
+            _terminology_candidate_snapshot(
+                candidates_by_source.get(unit.source_text.casefold()),
+                rows_by_source[unit.source_text.casefold()],
+            )
+            for unit in batch
+        ]
+        draft = _terminology_task(
+            project, document, language, source_keys, snapshots, batch_context,
+            len(units) - 1, len(units),
+        )
+        if task_input_tokens(draft) > budget:
+            return "input"
+        output = 120 + sum(80 + len(key.encode("utf-8")) for key in source_keys)
+        if compact and output > limits["max_output_tokens"]:
+            return "output"
+        return None
+
+    if compact and language.get("reading_draft"):
+        # Already grouped by effort. Fill the available budget with intact
+        # snapshots instead of recursively halving the remaining candidates.
+        fitted = []
+        start = 0
+        while start < len(units):
+            low, high = 1, min(len(units) - start, max(1, (limits["max_output_tokens"] - 120) // 80))
+            best = None
+            while low <= high:
+                count = (low + high) // 2
+                batch = units[start:start + count]
+                encoded = _neighbor_context(units, start, start + count, context)
+                exceeded = overflow(batch, encoded)
+                if exceeded:
+                    high = count - 1
+                else:
+                    best = (batch, encoded, [])
+                    low = count + 1
+            if best is None:
+                raise ValueError(f"Terminology task for {units[start].source_text!r} exceeds the configured "
+                                 f"{exceeded} budget")
+            fitted.append(best)
+            start += len(best[0])
+        return fitted
+
     def fit(group: list[TranslationUnit]) -> list[tuple[list[TranslationUnit], str, list[dict[str, str]]]]:
         packed = translation_batches(group, capabilities, language, context, [])
         fitted = []
         for batch, batch_context, batch_glossary in packed:
-            source_keys = [unit.source_text for unit in batch]
-            snapshots = [
-                _terminology_candidate_snapshot(
-                    candidates_by_source.get(unit.source_text.casefold()),
-                    rows_by_source[unit.source_text.casefold()],
-                )
-                for unit in batch
-            ]
-            draft = _terminology_task(
-                project, document, language, source_keys, snapshots, batch_context,
-                len(units) - 1, len(units),
-            )
-            output = 120 + sum(80 + len(key.encode("utf-8")) for key in source_keys)
-            if task_input_tokens(draft) <= budget and (not compact or output <= limits["max_output_tokens"]):
+            exceeded = overflow(batch, batch_context)
+            if not exceeded:
                 fitted.append((batch, batch_context, batch_glossary))
             elif len(batch) > 1:
                 middle = len(batch) // 2
                 fitted.extend(fit(batch[:middle]))
                 fitted.extend(fit(batch[middle:]))
             else:
-                raise ValueError(
-                    f"Terminology task for {batch[0].source_text!r} exceeds the configured "
-                    + ("input budget" if task_input_tokens(draft) > budget else "output budget")
-                )
+                raise ValueError(f"Terminology task for {batch[0].source_text!r} exceeds the configured "
+                                 f"{exceeded} budget")
         return fitted
 
     return fit(units)
@@ -509,6 +541,16 @@ def _indexed_candidates(project, document, language):
     write_json(path, {"discovery_key": key, "terms": discovered,
                       "checksum": content_hash(json.dumps(discovered, ensure_ascii=False))})
     return discovered
+
+
+def _draft_priority(discovered, profile):
+    return {
+        term["source"].casefold() for term in discovered
+        if profile.term_class(term["source"], term["category"]) in {"difficult", "polysemy"}
+        or term["category"] == "book_concept"
+        or int(term["occurrence_count"]) >= 8
+        or (len(term["section_ids"]) >= 3 and int(term["occurrence_count"]) >= 5)
+    }
 
 
 def prepare_terminology(
@@ -542,10 +584,37 @@ def prepare_terminology(
         row["occurrence_count"] = candidate["occurrence_count"]
         row["notes"] = row["notes"] or candidate["notes"]
 
+    if language.get("reading_draft"):
+        profile = language["book_profile"]
+        pinned = set(profile.difficult + profile.polysemous)
+        # A rare book-specific concept may never reach the discovery threshold.
+        # Preserve its first spelling and context as a manual candidate.
+        for key in sorted(pinned - by_source.keys()):
+            pattern = term_source_pattern(key)
+            for unit in document.units:
+                if not unit.translatable:
+                    continue
+                text = strip_inline_markers(unit.source_text)
+                match = pattern.search(text)
+                if match:
+                    by_source[key] = {
+                        **dict.fromkeys(FIELDS, ""), "source": match.group(),
+                        "category": "difficult_concept" if key in profile.difficult else "polysemy",
+                        "status": "proposed", "first_occurrence": f"{unit.section_id}:{unit.id}",
+                        "notes": " ".join(text[max(0, match.start() - 40):match.end() + 40].split()),
+                    }
+                    break
     rows = sorted(by_source.values(), key=lambda row: row["source"].casefold())
     if not candidate_path.exists() or rows != original_rows:
         _write_rows(candidate_path, rows)
     pending = [row for row in rows if row["status"] == "proposed" and not row["preferred_translation"]]
+    if language.get("reading_draft"):
+        # Select from the entire discovery set, never the shrinking pending set.
+        # A deferred row stays proposed and empty for the later strict run.
+        priority = _draft_priority(discovered, profile)
+        approved = {r["source"].casefold() for r in load_glossary(terms_path)}
+        priority = (priority | pinned) - approved
+        pending = [row for row in pending if row["source"].casefold() in priority]
     units = [TranslationUnit.create(
         section_id="terminology", type="terminology_candidate", source_text=row["source"],
         translatable=True, source_language=document.source_language, target_language=document.target_language,

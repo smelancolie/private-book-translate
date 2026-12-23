@@ -264,6 +264,14 @@ def _task_path(project: Path, task_id: str) -> Path:
     return project / "work" / "tasks" / "translation" / f"{task_id}.json"
 
 
+def _task_metadata(metadata, batch):
+    if not (batch and batch.get("reading_draft") and batch.get("host_mark_paths") and metadata.get("marks")):
+        return metadata
+    return {**metadata, "marks": [
+        {k: v for k, v in mark.items() if k != "relative_path"} for mark in metadata["marks"]
+    ]}
+
+
 def build_translation_task(
     project: Path, document: Document, chapter_id: str, owner_id: str, *,
     proper_noun_slice: list[dict] | None = None,
@@ -307,7 +315,8 @@ def build_translation_task(
             {"id": unit.id, "chapter_id": chapter_id, "source_hash": unit.source_hash,
              "structure_hash": unit.structure_hash, "source_text": unit.source_text, "type": unit.type,
              "translatable": unit.translatable, "protected_tokens": _protected_tokens(unit.source_text),
-             "source_parent_id": unit.source_parent_id, "ordinal": index, "metadata": unit.metadata}
+             "source_parent_id": unit.source_parent_id, "ordinal": index,
+             "metadata": _task_metadata(unit.metadata, batch_context)}
             for index, unit in enumerate(units)
         ],
         "context_capsule": {

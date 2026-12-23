@@ -63,10 +63,17 @@ def worker_view(payload, worker, *, known_rules=None):
     _remap(view, mapping)
     fields = ("style_rules", "translation_quality_rules", "rubric", "required_evidence_schema")
     rules = {key: view[key] for key in fields if key in view}
+    batch = view.get("context_capsule", {}).get("batch") or {}
+    if batch.get("reading_draft") and "section_context" in batch:
+        # A draft's section_context is the common instruction, not the title
+        # or the adjacent excerpts. Include its exact content in the live key.
+        rules["section_context"] = batch["section_context"]
     version = _digest([worker, view["task_type"], rules])
     if known_rules == version:
-        for key in rules:
-            del view[key]
+        for key in fields:
+            view.pop(key, None)
+        if "section_context" in rules:
+            del batch["section_context"]
         view["use_loaded_rules"] = version
     else:
         view["rules_version"] = version
@@ -187,10 +194,30 @@ def _pack_marks(view):
             key = mark.pop("id")
             body = json.dumps(mark, ensure_ascii=False, sort_keys=True)
             refs.append([key, templates.setdefault(body, len(templates))])
-        meta["mark_id_template_index"] = refs
+        if ((view["context_capsule"].get("batch") or {}).get("reading_draft")
+                and all(key == str(i) for i, (key, _) in enumerate(refs))):
+            meta["template_by_mark_id_0_based"] = [index for _, index in refs]
+        else:
+            meta["mark_id_template_index"] = refs
     if not templates:
         return view
-    packed["mark_templates_zero_based"] = [json.loads(body) for body in templates]
+    bodies = [json.loads(body) for body in templates]
+    if (view["context_capsule"].get("batch") or {}).get("reading_draft"):
+        # Collapse an identical template shape only when every field round-trips.
+        tags = []
+        for body in bodies:
+            node = body.get("node")
+            data = node.get("c") if isinstance(node, dict) else None
+            if not isinstance(data, list) or len(data) != 2 or not isinstance(data[1], str):
+                break
+            tag = data[1]
+            if body != {"kind": "keep", "node": {"t": "RawInline", "c": ["html", tag]}}:
+                break
+            tags.append(tag)
+        else:
+            packed["keep_raw_html_templates_zero_based"] = tags
+            return packed
+    packed["mark_templates_zero_based"] = bodies
     return packed
 
 
@@ -237,23 +264,32 @@ def _restore_marks(text):
     return _SHORT.sub(lambda m: "⟦" + _KINDS[m[1]] + m[2] + "⟧", text)
 
 
+def _prepare_inline_marks(payload, texts, legend):
+    if _SHORT.search(json.dumps(payload, ensure_ascii=False)):
+        return
+    saved = 0
+    for text in texts:
+        short = _shorten(text)
+        if _restore_marks(short) != text:
+            return
+        saved += len(text.encode()) - len(short.encode())
+    if saved > len(json.dumps({"inline_marks": legend}, ensure_ascii=False).encode()) + 8:
+        payload["inline_marks"] = legend
+
+
+def prepare_draft(payload):
+    """Opt in per packet. Old reservations and literal shorthand stay canonical."""
+    legend = "In source_rows and output copy ~3; (⟦K3⟧), ~+3; (⟦P3⟧), ~-3; (⟦/P3⟧) intact, in order."
+    _prepare_inline_marks(payload, (row["source_text"] for row in payload["units"]), legend)
+
+
 def prepare_refinement(payload):
     """Freeze the wire format before hashing. Never rewrite the canonical texts."""
     payload["efficient_refinement"] = True
     if payload["task_type"] != "chapter_review":
         return
-    if _SHORT.search(json.dumps(payload, ensure_ascii=False)):
-        return
-    saved = 0
-    for row in payload["source_units"]:
-        for key in ("source_text", "target_text"):
-            text = row[key]
-            short = _shorten(text)
-            if _restore_marks(short) != text:
-                return
-            saved += len(text.encode()) - len(short.encode())
-    if saved > len(json.dumps({"inline_marks": _LEGEND}, ensure_ascii=False).encode()) + 8:
-        payload["inline_marks"] = _LEGEND
+    texts = (row[key] for row in payload["source_units"] for key in ("source_text", "target_text"))
+    _prepare_inline_marks(payload, texts, _LEGEND)
 
 
 def _pack_repair(view):
@@ -302,14 +338,45 @@ def _repair_changes(payload, result):
     return dict(task_id=result["task_id"], translations=[dict(unit_id=k, edits=v) for k, v in edits.items()])
 
 
+def _draft_view(view):
+    view["context_capsule"]["batch"].pop("host_mark_paths", None)
+    rows = view.pop("units")
+    if view.get("inline_marks"):
+        for row in rows:
+            row["source_text"] = _shorten(row["source_text"])
+        view["preserve_exactly"] = "Keep all inline marks and {{pn:…}} tokens in order and nested."
+    fields = [k for k in ("id", "type", "source_text", "metadata", "protected_tokens")
+              if any(row.get(k) for row in rows)]
+    view["source_columns"] = fields
+    view["source_rows"] = [[row.get(k) for k in fields] for row in rows]
+    terms = view.pop("glossary_slice", [])
+    if terms:
+        keys = list(dict.fromkeys(k for row in terms for k in row))
+        view["term_columns"] = keys
+        view["term_rows"] = [[row.get(k, "") for k in keys] for row in terms]
+    view["output_contract"] = "Return task_id and rows: [[id, target_text], ...]. All IDs once, in source order."
+    return view
+
+
 def continuous_view(payload, worker, *, known_rules=None):
     """One full reading per packet. Only the host copies identity and revision fields."""
+    if payload.get("task_type") == "terminology" and payload.get("reading_draft"):
+        # Keep occurrence IDs and snapshots on the host. Always supply the
+        # original spelling, frequency, category and occurrence excerpt.
+        fields = ["source", "category", "occurrence_count", "notes"]
+        return dict(task_type="terminology", task_id=payload["task_id"], rubric=payload["rubric"],
+                    term_columns=fields,
+                    term_rows=[[row[k] for k in fields] for row in payload["context_capsule"]["candidates"]],
+                    output_contract="Return task_id and rows: [[source, preferred_translation], ...]. "
+                                    "Copy every source exactly in order. Proposals require human approval.")
     if payload.get("task_type") not in {"translation", "chapter_review"}:
         return compact_view(payload, worker, known_rules=known_rules)
     view = worker_view(payload, worker, known_rules=known_rules)
     efficient = view.pop("efficient_refinement", False)
     if view["task_type"] == "translation":
         view = _stream_translation(view)
+        if (view["context_capsule"].get("batch") or {}).get("reading_draft"):
+            return _draft_view(view)
         if efficient:
             _pack_repair(view)
         return view
@@ -368,6 +435,23 @@ def _expand_review(payload, result):
 
 
 def restore_result(payload, result, *, compact=False, continuous=False):
+    terms = payload.get("reading_draft") and payload.get("task_type") == "terminology"
+    if continuous and (terms or (payload.get("context_capsule", {}).get("batch") or {}).get("reading_draft")):
+        rows = result.get("rows")
+        expected = payload["source_keys"] if terms else list(_unit_map(payload).values())
+        if (set(result) != {"task_id", "rows"} or result["task_id"] != payload["task_id"]
+                or not isinstance(rows, list)
+                or any(not isinstance(row, list) or len(row) != 2 or not isinstance(row[1], str)
+                       for row in rows)
+                or [row[0] for row in rows] != expected):
+            raise ValueError("Expected complete ordered draft rows")
+        if terms:
+            return dict(schema_version=payload["schema_version"], task_id=payload["task_id"],
+                        owner_id=payload["owner_id"], proposals=[
+                            dict(source=key, preferred_translation=text) for key, text in rows])
+        result = dict(task_id=result["task_id"], translations=[
+            dict(unit_id=key, target_text=_restore_marks(text) if payload.get("inline_marks") else text)
+            for key, text in rows])
     if continuous and payload.get("task_type") == "chapter_review":
         result = _expand_review(payload, result)
     elif (continuous and payload.get("efficient_refinement") and payload.get("task_type") == "translation"

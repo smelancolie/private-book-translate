@@ -1,6 +1,31 @@
 {
   "source_language": "en",
   "target_language": "zh-Hans",
+  "draft_checks": [
+    ["\\b(?:analogous to|by analogy with|in much the same way as|by way of analogy|to borrow (?:a|the) (?:phrase|term|expression) from)\\b", "分清类比与转述。核对引述止于何处、主句主语是谁，不把作者借此展开的推论归给被引者。"],
+    ["\\b(?:what or who|who or what|an other|whether .{1,60} or|impersonal .{1,40} personal)\\b", "概念尚待辨析时保留歧义。先问是什么还是谁，勿把他者预先译作人。"],
+    ["\\b(?:unless|only if|if and only if|neither|cannot|no more than|not necessarily|without)\\b", "逐句自检条件、否定范围和模态，不得反转论证方向。"],
+    ["\\b(?:means by|hereafter|by definition|in the sense of|what I call)\\b", "核查定义、术语义项和引语归属，勿将作者的特殊用法改写成一般解释。"],
+    ["\\b\\d{4}\\s+(?:number|issue)\\s+of\\b", "区分刊期与普通年月，结合刊名判断是否用“号”。"],
+    ["\\b(?:will not|won't|impossibility of)\\b", "辨别将来、意愿与不可能性，避免把不能误作不愿。"],
+    ["\\b(?:ça veille|without me|impersonal|anonymous)\\b", "核对无人称表达与自我指涉，不补出主体，避免领属语叠用。"],
+    ["\\b(?:platonic|aristotelian|kantian)\\b", "区分思想立场、论争归属和历史年代。"],
+    ["\\([^()]{100,}\\)|[–—][^–—]{60,}[–—]|\\b(?:impossibility of|of (?:my|his|her|their) .{1,40}\\bof)\\b", "读通主句与插语，疏解多层定语，保留修饰范围。"]
+  ],
+  "draft_instruction": "逐项完整译为自然准确的简体中文，保留注释和论证关系。独立外语引文须有中译，可附原文，后文释词不能代替翻译。prior_usage_examples 仅供核对书名和概念，按语境区分义项，批准术语优先。自查漏译、否定、概念对举、数字、术语及标记顺序。只返回译文。",
+  "draft_repair": "逐项对照原文纠错。独立外语引文须补全中译，可附原文。书目、缩写及合理变体可保留。不得为消除误报而改错内容。",
+  "draft_audit": {
+    "required_check": "en_zh_hans_reading_v2",
+    "source_word": "[A-Za-z]+(?:['’-][A-Za-z]+)*",
+    "target_script": "[\\u3400-\\u9fff\\U00020000-\\U000323af]",
+    "residual": "(?:[A-Za-z]+[\\s,;:]+){11}[A-Za-z]+",
+    "numbers": "(?<!\\d)\\d+(?!\\d)",
+    "number_check": "en_zh_hans_references_v1",
+    "min_words": 16,
+    "long_copy_words": 50,
+    "min_ratio": 0.55,
+    "max_ratio": 6
+  },
   "refinement_checks": [
     ["\\b(?:nomenclature|pun|wordplay|play on words|literal meaning|names? of|named after)\\b", "核查命名、双关和字面义与论证的关系，核对正文与注释译名。"],
     ["\\b(?:le mourir|la mort|in distinction from|as opposed to|the intelligible|the sensible)\\b", "核对概念对举和同位关系，保留原有限定。"]

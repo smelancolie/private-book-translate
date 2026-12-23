@@ -14,7 +14,7 @@ from .glossary import load_glossary, prepare_terminology
 from .language import load_language_package
 from .model import Document, content_hash_bytes, content_hash
 from .batching import (
-    ensure_task_budget, estimate_tokens, fit_task_batches, maximum_unit_tokens, provider_budgets,
+    draft_batch, ensure_task_budget, estimate_tokens, fit_task_batches, maximum_unit_tokens, provider_budgets,
     split_oversized_units, translation_batches, translation_output_budget,
 )
 from .providers import OpenAICompatibleProvider, ProviderCapabilities, TranslationProvider
@@ -25,7 +25,7 @@ from .qa import (
 )
 from .spotcheck import validate_spotcheck
 from .execution import (
-    PatchConflict,
+    PatchConflict, document_revision,
     apply_translation_patch,
     build_translation_task,
     create_translation_task,
@@ -118,7 +118,21 @@ def _translate_agent(
                 unit_ids=[unit.id for unit in batch], batch_context=json.loads(batch_context),
             )
 
-        if resume_task_id is not None:
+        def draft_queue(remaining, pending_id):
+            if pending_id:
+                saved = load_translation_task(project, pending_id)
+                batch = remaining[:len(saved["unit_ids"])]
+                yield batch, json.dumps(saved["context_capsule"]["batch"], ensure_ascii=False)
+                remaining = remaining[len(batch):]
+            while remaining:
+                chapter = [u for u in document.units if u.section_id == section.section_id and u.translatable]
+                batch, encoded = draft_batch(chapter, remaining, budget, output, draft, language["draft_instruction"])
+                yield batch, encoded
+                remaining = remaining[len(batch):]
+
+        if language.get("reading_draft"):
+            batches = draft_queue(units, resume_task_id)
+        elif resume_task_id is not None:
             saved = load_translation_task(project, resume_task_id)
             selected = set(saved["unit_ids"])
             batch = [unit for unit in units if unit.id in selected]
@@ -247,6 +261,46 @@ def assert_project_source_current(project: Path) -> None:
     _assert_source_current(project, manifest, document, _adapter(manifest["format"]))
 
 
+def _draft_path(project, manifest):
+    target, _ = _output_paths(project, manifest)
+    return target.with_name(f"{target.stem}.draft{target.suffix}")
+
+
+def _build_draft(project, manifest, document, report):
+    adapter = _adapter(manifest["format"])
+    _assert_source_current(project, manifest, document, adapter)
+    output = _draft_path(project, manifest)
+    if manifest["format"] == "epub":
+        adapter.render(document, output, source_path=project / manifest["source_file"])
+    else:
+        adapter.render(document, output)
+        _copy_markdown_assets(project, document)
+    adapter.validate(output)
+    write_json(project / "qa/draft.json", {
+        **report, "source": document.source_file_sha256, "revision": document_revision(document),
+        "output_hash": content_hash_bytes(output.read_bytes()), "output": output.name,
+    })
+    return output
+
+
+def validate_draft(project: Path) -> dict:
+    """Validate the saved reading copy separately from strict completion."""
+    project, manifest, document = _load_project(project)
+    path = project / "qa/draft.json"
+    if not path.exists() or document is None:
+        raise ValueError("No completed reading draft")
+    report = read_json(path)
+    adapter = _adapter(manifest["format"])
+    _assert_source_current(project, manifest, document, adapter)
+    output = _draft_path(project, manifest)
+    if (report["source"] != document.source_file_sha256 or report["output"] != output.name
+            or not output.is_file() or report["output_hash"] != content_hash_bytes(output.read_bytes())):
+        raise ValueError("Missing or stale reading draft")
+    adapter.validate(output)
+    return dict(target_only=str(output), warnings=report["warnings"], retained=report["retained"],
+                current_revision=report["revision"] == document_revision(document))
+
+
 def _build(project: Path, manifest: dict, document: Document) -> list[Path]:
     validate_qa(project, document)
     adapter = _adapter(manifest["format"])
@@ -287,8 +341,11 @@ def run_project(
     resume_translation_task_id: str | None = None, resume_fix_task_id: str | None = None,
     auxiliary_executor: AgentExecutor | None = None, capabilities: ProviderCapabilities | None = None,
     routing: ModelRouting | None = None,
-    stop_after_terminology: bool = False,
+    stop_after_terminology: bool = False, reading_draft: bool = False,
 ) -> list[Path]:
+    if reading_draft and not (routing and routing.profile and routing.profile.continuous_handoff
+                              and auxiliary_executor is not None and not bilingual):
+        raise ValueError("Reading draft requires a target-only continuous host run")
     if routing is not None and (capabilities is not None or agent_model is not None or review_model is not None):
         raise ValueError("Pass either routing= or capabilities=/agent_model=/review_model=, not both")
     backend = select_translation_backend(translation_backend)
@@ -361,6 +418,7 @@ def run_project(
         language["concept_caps"] = active_routing.chapter_review.capabilities
         language["route_key"] = content_hash(json.dumps(active_routing.to_dict(), sort_keys=True))
         language["assignments"] = active_routing.profile.assignments(fresh)
+        language["reading_draft"] = reading_draft
     prepare_terminology(
         project, fresh, active_provider, language,
         executor=auxiliary_executor,
@@ -371,6 +429,14 @@ def run_project(
         _write_run_state(project, "terminology_ready")
         return []
     glossary = load_glossary(project / "glossary" / "terms.csv")
+    if reading_draft:
+        from .draft import check_and_repair
+        fresh = auxiliary_executor.run_sections(fresh, active_routing, language, glossary, reviewer_id)
+        fresh, report = check_and_repair(project, fresh, active_routing, language, glossary,
+                                         agent_executor, resume_fix_task_id)
+        result = _build_draft(project, manifest, fresh, report)
+        _write_run_state(project, "draft_ready")
+        return [result]
     if backend == "agent" and not active_routing.profile:
         fresh = _translate_agent(
             fresh, project, active_routing.translation.capabilities, language, glossary,

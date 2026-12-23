@@ -4,6 +4,8 @@ For optional single-window routing, worker reservations and concurrent chapter h
 
 [简体中文](README.md) | **English**
 
+**Reading copy and optional refinement.** Start a new continuous host run with `advance_host_run(project, routing=routing, phase="draft")`. At `draft_ready`, read the separate `*.draft.md` or `*.draft.epub` file and check warnings with `private_translate.core.pipeline.validate_draft(project)`. Call `advance_host_run(project, phase="refine")` when you want independent review of the saved translation. Existing calls keep the strict workflow. A reading copy grants no formal QA credit. See the [host guide](docs/single-window.md#可读初版与按需精修).
+
 A translation project for EPUB and Markdown that prioritizes local files. The primary execution path is **Codex / host integration → Python core**, and the initial language pair is English → Simplified Chinese (`en` → `zh-Hans`). Source files, translation state, glossaries, QA records, and outputs are stored in separate `projects/<id>/` workspaces. Each project includes its own Git ignore rules; initialization inside a Git repository also verifies that private state is actually ignored.
 
 Terminology proposals, translation, chapter review, book consistency review, and repairs in the primary host workflow are all performed by Codex Agents. The Python core does not construct or call an HTTP provider, and no separate provider API key needs to be configured; the host handles model requests. The internal API execution path continues to use the existing provider adapter, whose keys are read only from environment variables and are never written into the project.

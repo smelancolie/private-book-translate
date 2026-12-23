@@ -261,7 +261,10 @@ def _agent_review_fixes(
 ) -> tuple[Document, int]:
     issue_ids = {issue["unit_id"] for issue in issues}
     selected = [unit for unit in document.units if unit.section_id == chapter_id and unit.id in issue_ids]
-    context = json.dumps({"purpose": "fix these independent review findings"}, ensure_ascii=False)
+    reading_draft = language.get("reading_draft")
+    purpose = language["draft_repair"] if reading_draft else "fix these independent review findings"
+    control_dir = "draft-controls" if reading_draft else "chapter-controls"
+    context = json.dumps({"purpose": purpose}, ensure_ascii=False)
     applied = review_round["fixes_applied"]
     budget = provider_budgets(capabilities, language)["translation_batch_target_tokens"]
     batches = []
@@ -276,7 +279,11 @@ def _agent_review_fixes(
         pending_ids = set(saved["unit_ids"])
         batch = [unit for unit in selected if unit.id in pending_ids]
         selected = [unit for unit in selected if unit.id not in pending_ids]
-        batches.append((batch, saved["context_capsule"]["batch"]))
+        if reading_draft and not batch and pending_ids <= completed_ids:
+            # A crash can leave request.json one step behind the patch archive.
+            resume_task_id = None
+        else:
+            batches.append((batch, saved["context_capsule"]["batch"]))
     def fix_context(batch, batch_context):
         batch_ids = {unit.id for unit in batch}
         previous = rounds[-2].get("issues", []) if len(rounds) > 1 else []
@@ -310,7 +317,7 @@ def _agent_review_fixes(
         ensure_task_budget(task, budget)
         if task["task_id"] not in review_round.setdefault("fix_task_ids", []):
             review_round["fix_task_ids"].append(task["task_id"])
-        control = project / "qa" / "chapter-controls" / f"{chapter_id}.json"
+        control = project / "qa" / control_dir / f"{chapter_id}.json"
         write_json(control, {"rounds": rounds, "latest_round_status": review_round["latest_round_status"]})
         patch = executor.execute(task, model=model)
         if not isinstance(patch, dict):

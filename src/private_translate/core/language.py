@@ -4,6 +4,14 @@ import json
 import re
 from pathlib import Path
 
+from ..languages.en_zh_hans.draft import prior_usage, required_fixes, title_warning
+from ..languages.en_zh_hans.numbers import reference_numbers_match
+
+
+NUMBER_CHECKS = {"en_zh_hans_references_v1": reference_numbers_match}
+DRAFT_CHECKS = {"en_zh_hans_reading_v2": required_fixes}
+DRAFT_REFERENCES = {"en_zh_hans_reading_v2": (prior_usage, title_warning)}
+
 
 def passage_checks(rows, checks):
     """Source cues for a full read. These are never issues or automatic edits."""

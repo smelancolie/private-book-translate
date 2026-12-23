@@ -14,10 +14,10 @@ from .core.execution import (
     load_translation_task, validate_translation_patch, validate_review_evidence_current,
 )
 from .core.glossary import load_glossary, seed_decisions, validate_terminology_result, validate_terminology_task_current
-from .core.language import load_language_package
+from .core.language import DRAFT_REFERENCES, load_language_package
 from .core.model import content_hash
 from .core.packets import (add_passage_checks, compact_view, continuous_view, load_packet, packet_path,
-                           prepare_refinement, restore_result, save_packet, worker_view)
+                           prepare_draft, prepare_refinement, restore_result, save_packet, worker_view)
 from .core.providers import ProviderCapabilities
 from .core.qa import (
     validate_book_consistency_result, validate_book_consistency_task_current,
@@ -98,17 +98,23 @@ class FileHostExecutor:
             raise ValueError("A pending chapter disappeared")
         # Drain existing work first, then prefer longer chapters. Do not lose other
         # in-flight IDs when one worker returns early.
-        limit = routing.profile.translators + routing.profile.reviewers
+        draft = language.get("reading_draft")
+        limit = routing.profile.translators + (0 if draft else routing.profile.reviewers)
+        busy = set()
         chapter_executor = FileHostExecutor(self.project)
         for chapter in sorted(sizes, key=lambda k: (k not in outstanding, -sizes[k])):
             if len(pending) >= limit and chapter not in outstanding:
                 break
             previous = outstanding.get(chapter)
+            owner, reviewer_index = language["assignments"][chapter]
+            if draft and owner in busy and not previous:
+                continue
             translation_id = fix_id = None
             if previous:
                 task_id = previous["task_id"]
                 if not _response_path(self.project, task_id).exists():
                     pending.append(previous)
+                    busy.add(owner)
                     continue
                 if previous["task_type"] == "translation":
                     archive = self.project / "work/patches/translation" / f"{task_id}.json"
@@ -117,11 +123,12 @@ class FileHostExecutor:
                             fix_id = task_id
                         else:
                             translation_id = task_id
-            owner, reviewer_index = language["assignments"][chapter]
             try:
                 document = _translate_agent(
                     document, self.project, routing.translation.capabilities, language, glossary,
                     chapter_executor, routing.translation.model, translation_id, section_id=chapter, owner_id=owner)
+                if draft:
+                    continue
                 document = run_chapter_qa_agent(
                     self.project, document, None, language, glossary, chapter_executor,
                     reviewer_id=f"{reviewer_id}:{reviewer_index}", translation_owner_id=owner,
@@ -131,6 +138,7 @@ class FileHostExecutor:
                     fix_capabilities=routing.repair.capabilities, section_id=chapter)
             except HostTaskPending as blocked:
                 pending.append(blocked.task)
+                busy.add(owner)
                 # Patch application returns a replacement Document. Do not let an
                 # older in-memory copy overwrite another chapter's accepted result.
                 if previous:
@@ -240,6 +248,7 @@ def get_project_status(project: Path) -> dict:
     request = get_host_request(project)
     window = get_window_status(project)
     return {"project_id": manifest["project_id"], "status": status,
+            **({"phase": "draft"} if request.get("phase") == "draft" else {}),
             **({"window": window} if window["status"] != "unmetered" else {}),
             "unit_counts": counts, "host_status": request["status"],
             "pending_task_ids": [item["task"]["task_id"] for item in request["tasks"]]}
@@ -252,6 +261,15 @@ def list_projects(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> list[dict]:
         status = get_project_status(Path(record["path"]))
         results.append({**record, **status})
     return results
+
+
+def get_draft_progress(project: Path) -> dict:
+    """Local word coverage and current-window readings. Never price tokens as quota."""
+    from .core.draft import draft_progress
+    project, _, document = _load_project(project)
+    if get_host_request(project).get("phase") != "draft" or document is None:
+        raise ValueError("No current reading draft")
+    return draft_progress(project, document, get_window_status(project))
 
 
 def seed_terminology_decisions(project: Path, *, previous: Path) -> dict:
@@ -306,12 +324,24 @@ def _project_call(project, task_ids, *, platform, model, tier, reasoning_effort,
         raise ValueError("Worker call exceeds budget. Split grouped consistency tasks")
     if packet and routing.profile.continuous_handoff:
         checks = list(language.get("passage_checks", ()))
+        batch = payload.get("context_capsule", {}).get("batch") or {}
+        if batch.get("reading_draft"):
+            checks.extend(language.get("refinement_checks", ()))
+            checks.extend(language["draft_checks"])
         if routing.profile.efficient_refinement and (
-                payload.get("task_type") == "chapter_review" or
-                (payload.get("context_capsule", {}).get("batch") or {}).get("current_targets")):
+                payload.get("task_type") == "chapter_review" or batch.get("current_targets")):
             checks.extend(language.get("refinement_checks", ()))
             prepare_refinement(payload)
         add_passage_checks(payload, checks)
+        if batch.get("reading_draft"):
+            examples_for, _ = DRAFT_REFERENCES[language["draft_audit"]["required_check"]]
+            _, _, document = _load_project(project)
+            examples = examples_for(document, payload)
+            if examples:
+                payload["prior_usage_examples"] = examples
+                if task_input_tokens(continuous_view(payload, first["worker_id"])) > limit:
+                    del payload["prior_usage_examples"]
+            prepare_draft(payload)
     return first, payload, limit
 
 
@@ -348,7 +378,7 @@ class _InvalidOutput(ValueError):
                            packet_id=call["packet_id"], reason=reason, **details)
 
 
-def _checked_packet(project, call):
+def _checked_packet(project, call, *, collecting=False):
     """Validate all members of this delivery before committing any of them."""
     payload = load_packet(project, call)
     path = packet_path(project, call["packet_id"], output=True)
@@ -382,13 +412,42 @@ def _checked_packet(project, call):
     checked = []
     for result in results:
         try:
+            draft = (payload.get("context_capsule", {}).get("batch") or {}).get("reading_draft")
+            retained = result.pop("retained", {}) if draft else None
+            if draft:
+                from .core.draft import correction_rows, packet_checks
+                scope_path = packet_path(project, call["packet_id"]).with_suffix(".scope.json")
+                scope = read_json(scope_path) if scope_path.exists() else None
+                result = correction_rows(result, scope)
             restored = restore_result(payload, result, compact=call.get("compact", False),
                                       continuous=call.get("continuous", False))
-            checked.append(_validated_host_result(project, restored, worker=call["worker"]))
+            response, validated = _validated_host_result(project, restored, worker=call["worker"],
+                                                         packet_id=call["packet_id"])
         except PatchConflict:
             raise
         except (ValueError, TypeError, KeyError) as error:
             raise _InvalidOutput(call, str(error)[:200]) from error
+        records = None
+        if draft:
+            _, _, document = _load_project(project)
+            required = []
+            checks, records = packet_checks(document, payload, validated, retained, required=required)
+            if records is None:
+                details = dict(checks=checks)
+                if required:
+                    details["must_fix"] = required
+                if collecting and (checks or scope):
+                    # Preserve the last validated candidate across process restarts. A retry
+                    # can introduce new warnings but cannot expand its own edit permissions.
+                    allowed = scope["allowed"] if scope else list(checks)
+                    write_json(scope_path, dict(scope or {}, allowed=allowed, rows=result["rows"]))
+                    raise _InvalidOutput(call, "Correct all must_fix rows. Send task_id, updates: "
+                                         "[[id, [[unique_old, new], ...]], ...] or [id, full_text] per row, "
+                                         "and retained: {id: reason} for remaining warnings only.",
+                                         allowed=allowed, **details)
+                raise _InvalidOutput(call, "Correct all must_fix rows. Fix or explain other flagged rows. "
+                                     "Remove obsolete reasons.", **details)
+        checked.append((response, validated, records))
     return checked
 
 
@@ -414,12 +473,14 @@ def _collect_packet(project, call, *, worker, tokens=None, failed=False):
         return
     ids = call["task_ids"]
     if not failed:
-        for path, result in _checked_packet(project, call):
+        for path, result, records in _checked_packet(project, call, collecting=True):
+            if records:
+                write_json(project / "qa/draft-confirmations" / path.name, records)
             _store_host_result(path, result)
     finish_host_call(project, worker, ids, failed=failed, tokens=tokens)
 
 
-def _session_budget(selection, previous, used):
+def _session_budget(selection, previous, used, *, single_delivery=False):
     """Bound the gap when the monitor has not yet counted the just-finished generation."""
     session = selection.get("session_id")
     if not isinstance(session, str) or not session.strip():
@@ -432,7 +493,12 @@ def _session_budget(selection, previous, used):
     if selection.get("context_through") != previous["packet_id"]:
         # A reported output of zero is meaningful only on a completed telemetry record.
         output = previous.get("tokens", {}).get("output", previous["output_reserve"])
-        floor = previous["context_tokens"] + previous["input_estimate"] + output
+        # A completion hook can run before telemetry for the tool call arrives.
+        # A fresh measurement right before that packet replaces only the older
+        # accumulated estimate. Still charge its full cold input and output.
+        measured = single_delivery and selection.get("context_before_packet") == previous["packet_id"]
+        base = used if measured else previous["context_tokens"]
+        floor = base + previous["input_estimate"] + output
         used = max(used, floor)
     return used, meta
 
@@ -542,9 +608,13 @@ def host_cycle(project: Path, *, completed=(), plan=None, usage=None, bilingual=
             if type(used) is not int or used < 0 or type(ceiling) is not int or ceiling <= 0:
                 raise ValueError("Invalid live context size")
             if continuous:
-                used, session = _session_budget(selection, previous, used)
-                default_cap = 5 if routing.profile.efficient_refinement and task["task_type"] in {
-                    "translation", "chapter_review"} else None
+                single_delivery = bool(
+                    req.get("phase") == "draft" and previous and not previous.get("failed")
+                    and selection.get("context_before_packet") == previous["packet_id"]
+                    and not packet_path(project, previous["packet_id"]).with_suffix(".scope.json").exists())
+                used, session = _session_budget(selection, previous, used, single_delivery=single_delivery)
+                bounded = routing.profile.efficient_refinement or req.get("phase") == "draft"
+                default_cap = 5 if bounded and task["task_type"] in {"translation", "chapter_review"} else None
                 cap = selection.get("max_session_packets", default_cap)
                 if cap is not None:
                     if type(cap) is not int or cap < 1:
@@ -572,7 +642,7 @@ def host_cycle(project: Path, *, completed=(), plan=None, usage=None, bilingual=
                           chapter=info["chapter"])
         if continuous:
             packet.update(continuous=True, output_reserve=info["output_reserve"], **session)
-            if routing.profile.efficient_refinement:
+            if routing.profile.efficient_refinement or req.get("phase") == "draft":
                 packet["preflight"] = True
             if task["task_type"] in {"translation", "chapter_review"}:
                 packet["rules_version"] = view(payload, worker)["rules_version"]
@@ -584,6 +654,87 @@ def host_cycle(project: Path, *, completed=(), plan=None, usage=None, bilingual=
                 and packet["rules_version"] == packet.get("previous_rules")):
             result["dispatch"][-1]["continue_from"] = packet["previous"]
     return result
+
+
+def draft_exchange(project: Path, *, worker: str, session_id: str, plan, completed=None,
+                   tokens=None, usage=None) -> dict:
+    """Host-side, single-translator handoff. Deliver the returned view directly to this
+    live worker. A completion acknowledges its context. Omit it on a cold start.
+    """
+    project = project.resolve(strict=True)
+    routing = load_project_routing(project)
+    if (get_host_request(project).get("phase") != "draft" or not routing or not routing.profile
+            or not routing.profile.continuous_handoff or routing.profile.translators != 1):
+        raise ValueError("Expected a continuous single-translator draft")
+    notices = []
+    if completed is not None:
+        call = _packet_calls(project).get(completed)
+        if (not call or "finished" in call or call["worker"] != worker
+                or call.get("session_id") != session_id or call["kind"] not in {"translation", "repair"}):
+            raise ValueError("Expected this session's active draft packet")
+        notices.append(dict(packet_id=completed, worker=worker, tokens=tokens))
+    elif tokens is not None:
+        raise ValueError("Token counts require a completed packet")
+
+    def select(info):
+        if info["kind"] not in {"translation", "repair"}:
+            return None
+        choice = plan(info)
+        if choice is not None and (choice["worker"] != worker or choice.get("session_id") != session_id):
+            raise ValueError("Draft plan changed worker or session")
+        return choice
+
+    cycle = host_cycle(project, completed=notices, plan=select, usage=usage, max_in_flight=1)
+    if cycle.get("corrections"):
+        return cycle["corrections"][0]
+    if not cycle["dispatch"]:
+        return cycle
+    job, = cycle["dispatch"]
+    view = read_worker_packet(project, job["packet_id"], worker=worker, continue_from=completed)
+    return dict(status="dispatch", **job, view=view)
+
+
+def handle_draft_event(project: Path, *, worker: str, session_id: str, plan, enqueue,
+                       completed=None, tokens=None, usage=None, next_session=None):
+    """Local event hook for a short controller. Return only exceptions and gates.
+
+    enqueue delivers directly to the live translator and returns True immediately
+    on confirmed delivery. A scoped retry is offered once per reservation. Never
+    send chapter text to the controller or run a waiting loop in the core.
+    Optional next_session(info) supplies (fresh_session_id, plan) or None.
+    It must not dispatch work. Only enqueue receives a reserved job.
+    """
+    event = draft_exchange(project, worker=worker, session_id=session_id, plan=plan,
+                           completed=completed, tokens=tokens, usage=usage)
+    if (next_session is not None and completed is not None and event["status"] == "awaiting_host"
+            and not event["waiting"] and len(event["deferred"]) == 1
+            and event["deferred"][0].get("reason") in {"session_limit", "context_full"}):
+        rotation = next_session(dict(event["deferred"][0]))
+        if rotation is not None:
+            session_id, fresh_plan = rotation
+            if (not isinstance(session_id, str) or not session_id.strip() or session_id != session_id.strip()
+                    or any(c.get("session_id") == session_id for c in _packet_calls(project).values())):
+                raise ValueError("Expected an unused draft session_id")
+            # One cold attempt. Never resubmit the completion or the usage snapshot.
+            event = draft_exchange(project, worker=worker, session_id=session_id, plan=fresh_plan)
+    if event["status"] == "correction_required" and event.get("allowed"):
+        scope_path = packet_path(project, completed).with_suffix(".scope.json")
+        scope = read_json(scope_path)
+        if scope.get("retry_sent"):
+            return event
+        # Commit before the handoff so restart or ambiguous delivery cannot
+        # automatically spend another generation on the same packet.
+        scope["retry_sent"] = True
+        write_json(scope_path, scope)
+        event["task_id"], = _packet_calls(project)[completed]["task_ids"]
+        event["output"] = packet_path(project, completed, output=True).relative_to(project).as_posix()
+    elif event["status"] != "dispatch":
+        return event
+    if next_session is not None:
+        event["session_id"] = session_id
+    if enqueue(event) is not True:
+        return dict(status="check_delivery", packet_id=event["packet_id"], worker=worker)
+    return None
 
 
 def handle_host_event(project: Path, *, enqueue, plan, completed=(), usage=None,
@@ -613,7 +764,7 @@ def submit_host_result(project: Path, result: dict, *, worker: str | None = None
     return _store_host_result(*_validated_host_result(project, result, worker=worker))
 
 
-def _validated_host_result(project, result, *, worker):
+def _validated_host_result(project, result, *, worker, packet_id=None):
     project = project.resolve(strict=True)
     if not isinstance(result, dict):
         raise ValueError("Host result must be a JSON object")
@@ -643,10 +794,13 @@ def _validated_host_result(project, result, *, worker):
         raise ValueError("Host result does not belong to the pending request")
     if "platform" in item:
         meter = project / "state/host-window.json"
-        if meter.exists() and not any(
-                c["worker"] == worker and result["task_id"] in c["task_ids"] and "finished" not in c
-                for c in read_json(meter)["calls"]):
-            raise ValueError("Missing or incorrect worker reservation")
+        if meter.exists():
+            active = next((c for c in read_json(meter)["calls"] if c["worker"] == worker
+                           and result["task_id"] in c["task_ids"] and "finished" not in c), None)
+            if not active:
+                raise ValueError("Missing or incorrect worker reservation")
+            if request.get("phase") == "draft" and active.get("packet_id") != packet_id:
+                raise ValueError("Collect the reserved draft packet through host_cycle")
         for field in ("model", "reasoning_effort"):
             if field in result and result[field] != item[field]:
                 raise ValueError("Worker reported a different model or reasoning effort")
@@ -655,6 +809,10 @@ def _validated_host_result(project, result, *, worker):
     if task["task_type"] == "translation":
         _validate_auxiliary_task_current(project, task)
         validate_translation_patch(project, result)
+        if request.get("phase") == "draft":
+            from .core.draft import validate_draft_patch
+            checking_packet = bool(packet_id and (task["context_capsule"].get("batch") or {}).get("reading_draft"))
+            validate_draft_patch(task, result, checking_packet=checking_packet)
     elif task["task_type"] == "chapter_review":
         validate_review_evidence_current(project, result, task)
     elif task["task_type"] == "terminology":
@@ -706,12 +864,14 @@ def advance_host_run(
     routing: ModelRouting | None = None,
     bilingual: bool = False, agent_model: str | None = None,
     review_model: str | None = None, reviewer_id: str = "host:chapter-reviewer",
-    parallel_review: bool = False,
+    parallel_review: bool = False, phase: str | None = None,
 ) -> dict:
     """Run until the next Agent task(s) or candidate output, then return immediately.
 
     Use the same capabilities/routing settings throughout one pending run. All
     model tasks, including terminology and consistency, execute in the host.
+    phase="draft" starts a reading copy on a new continuous profile. Omit
+    phase on resume. After draft_ready, phase="refine" starts strict QA.
     When parallel_review=True, all pending read-only review batches for the
     current chapter or book-consistency round are returned together.
     """
@@ -721,6 +881,27 @@ def advance_host_run(
         agent_model=agent_model, review_model=review_model,
     )
     pending = get_host_request(project)
+    previous_phase = pending.get("phase", "refine")
+    if phase is None:
+        phase = previous_phase
+    if phase not in {"draft", "refine"}:
+        raise ValueError("Expected draft or refine phase")
+    if previous_phase != phase and pending["status"] not in {"not_started", "draft_ready"}:
+        raise ValueError("Cannot change phase during an active run")
+    if phase == "draft" or previous_phase == "draft":
+        if not active_routing.profile or not active_routing.profile.continuous_handoff:
+            raise ValueError("Reading draft requires a continuous host profile")
+        if pending["status"] != "not_started" and load_project_routing(project) != active_routing:
+            raise ValueError("Keep the original draft routing and translation owners")
+        if phase == "draft" and bilingual:
+            raise ValueError("Reading draft is target-only")
+        if pending["status"] == "draft_ready":
+            assert_project_source_current(project)
+            if phase == "draft":
+                from .core.pipeline import validate_draft
+                if not validate_draft(project)["current_revision"]:
+                    raise ValueError("Draft state changed after export")
+                return pending
     resume_translation = resume_fix = None
     meter = get_window_status(project)
     if meter["status"] != "unmetered":
@@ -744,6 +925,8 @@ def advance_host_run(
                 t["task_type"] == "translation" and not t["context_capsule"]["batch"].get("consistency_issues"))
                 for t in stored_tasks):
             section_tasks = {t["chapter_id"]: t for t in stored_tasks}
+            if phase == "draft" and stored_tasks[0]["context_capsule"]["batch"].get("review_issues"):
+                section_tasks = {}  # One targeted repair after the translation queue drains.
         snapshot = None
         for stored_task in stored_tasks:
             if stored_task["task_type"] == "book_consistency":
@@ -772,6 +955,7 @@ def advance_host_run(
             resume_translation_task_id=resume_translation,
             resume_fix_task_id=resume_fix,
             stop_after_terminology=stop_after_terminology,
+            reading_draft=phase == "draft",
         )
     except HostTaskPending as pending_task:
         save_project_routing(project, active_routing)
@@ -789,8 +973,14 @@ def advance_host_run(
         _write_run_state(project, "awaiting_host", host_task_id=pending_task.task["task_id"])
     else:
         save_project_routing(project, active_routing)
-        request = {"status": "terminology_ready" if stop_after_terminology else "spotcheck_pending", "operation": "run", "tasks": [],
+        status = "draft_ready" if phase == "draft" else "spotcheck_pending"
+        request = {"status": "terminology_ready" if stop_after_terminology else status, "operation": "run", "tasks": [],
                    "outputs": [str(path) for path in outputs]}
+    if phase == "draft":
+        request["phase"] = phase
+        if request["status"] == "draft_ready":
+            report = read_json(project / "qa/draft.json")
+            request["warnings"] = len(report["warnings"])
     write_json(_request_path(project), request)
     return request
 
@@ -827,7 +1017,10 @@ def start_host_spotcheck(
     if saved and saved.profile and (routing not in (None, saved) or selected_model != saved.spotcheck.model
             or selected_tier != saved.spotcheck.tier or selected_capabilities != saved.spotcheck.capabilities):
         raise ValueError("Spotcheck requires the saved single-window route")
-    if get_host_request(project)["status"] in {"awaiting_host", "results_ready"}:
+    current = get_host_request(project)
+    if current.get("phase") == "draft":
+        raise ValueError("Run strict refinement before spotchecking a reading draft")
+    if current["status"] in {"awaiting_host", "results_ready"}:
         raise ValueError("A host request is already pending; resume it before starting another")
     if not reviewer_a_id.strip() or not reviewer_b_id.strip() or reviewer_a_id.casefold() == reviewer_b_id.casefold():
         raise ValueError("Spotcheck requires two distinct host workers")
